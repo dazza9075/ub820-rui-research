@@ -59,7 +59,18 @@ mocserver (its AVIOLIB code) decides bitstream vs PCM and the channel count per 
 - **Correction (BD-disc comparison):** that line is not the HDMI output.
   - On a 4K disc, mocserver's monitor attributes show what the disc player sets: HDMIOUT coding type 6 (TrueHD) or 8 (DTS-HD MA), the bitstream flag, and 7.1 for TrueHD.
   - With the patched coding type, our playback still reads HDMIOUT = PCM, 2ch, and the soundbar shows stereo PCM.
-  - So the coding-type patch alone is not enough. What drives HDMIOUT is still open.
+  - The decoder-open patch alone was not enough.
+- **Solved (2026-11-29): lossless bitstream works.** TrueHD/Atmos, DTS-HD MA and DTS:X reach the soundbar.
+  - vcavsrv reports the coding type twice:
+    1. When the audio decoder opens (the constant patched above).
+    2. Again on every audio-info event from the DSP during play, from a small table indexed by the AVD codec (vaddr `0x1db88`, u16 entries).
+  - That table maps everything except AC-3, MPEG and E-AC-3 to 2 (PCM). It overwrote the first report about a second into play, and mocserver re-decided 2-channel PCM.
+  - Fix: set entries 5 (DTS core) → 4, 6 (TrueHD) → 6, 14 (DTS-HD HRA) → 7 and 16 (DTS-HD MA) → 8, plus the matching decoder-open constant.
+    - mocserver then programs HDMI for HBR: `[HDMI] To : Bitstrem(HBR I2S) T-HD 768k`, and the monitor attrs read 0x9e = 6/8 with 0xa1 = 1.
+  - No HDCP or "protected path" approval is involved. A plain stream-attribute report is enough.
+  - Setup → Digital Audio Output must be **Bitstream**. On PCM, mocserver outputs multichannel PCM by design.
+  - The monitor attrs 0x9e/0xa1 are mocserver's HDMI request, not a read-back of the HDMI transmitter.
+  - Remaining: each start or seek still has about 1 s of silence while the soundbar locks onto HBR. Seeks restart the stream.
 
 ## Files (`examples/player/`)
 
@@ -89,6 +100,6 @@ Build: `zig cc -target arm-linux-gnueabihf.2.20 -O2 -s X.c -o X -ldl` (subovl al
 - **Containers:** MKV/WebM, MP4/MOV, AVI, ASF, FLV, Ogg, MPEG-PS/TS/M2TS, WTV, raw ES.
 - **Audio copied:** AAC, AC-3, E-AC-3, MP2/MP3.
 - **Audio transcoded live to AC-3 640k:** DTS, DTS-HD MA, DTS:X, TrueHD, Atmos, FLAC, Opus, Vorbis.
-- **Lossless passthrough (experimental):** a 4-byte vcavsrv patch makes its "unknown codec" path return `vcav − 0x20` as the AVD codec (0x25 DTS, 0x26 TrueHD, 0x30 DTS-HD MA). AVD accepts and decodes these; whether HDMI bitstreams them is unverified.
+- **Lossless passthrough (experimental):** a 4-byte vcavsrv patch makes its "unknown codec" path return `vcav − 0x20` as the AVD codec (0x25 DTS, 0x26 TrueHD, 0x30 DTS-HD MA). With the coding-type table fix (above), HDMI bitstreams them: confirmed on a soundbar with TrueHD Atmos, DTS-HD MA and DTS:X.
 - **Subtitles:** SRT/ASS/WebVTT/mov_text (embedded or sidecar). Bitmap (PGS/DVD) not yet.
 - **Full-length films played end to end:** 1080p H.264 + DTS-HD MA; several 4K HDR HEVC + DTS:X/TrueHD films up to 94 Mbps; 720p MPEG-4 AVI.

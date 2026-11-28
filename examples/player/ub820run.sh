@@ -92,6 +92,11 @@ fi
 # 2026-11-28 console: MA -> IEC output "dts" bitstream (was "pcm 2D"); TrueHD -> "D1|ddg". AVR result: TBC by the user.
 if [ "${USE_LL:-0}" = 1 ] && [ -z "${UB820_LLBIN:-}" ]; then
   case "$AC:$ACODEC" in truehd:*) LB=ll_thd;; dts:48) LB=ll_ma;; dts:46) LB=ll_hr;; dts:*) LB=ll_core;; *) LB="";; esac
+  # 2026-11-29: vcavsrv.ll_all = .lossless + play-time CT table @0x1db88 fixed (TrueHD 6, DTS 4, HRA 7, MA 8; no P1).
+  # The old ll_* got overwritten to PCM by the per-event report (findings/hd-audio-output.md section 13/14). Atmos confirmed.
+  # ll2_* = ll_all + P1 (decoder-open report = same CT), so HDMI switches when the decoder opens, not ~1 s into play.
+  if [ -n "$LB" ] && [ -x $BIN/vcavsrv.ll2_${LB#ll_} ]; then LB=ll2_${LB#ll_}
+  elif [ -n "$LB" ] && [ -x $BIN/vcavsrv.ll_all ]; then LB=ll_all; fi
   [ -n "$LB" ] && [ -x $BIN/vcavsrv.$LB ] && UB820_LLBIN=$BIN/vcavsrv.$LB && echo "ub820run: lossless: $UB820_LLBIN" >&2
 fi
 SSO=""; [ -n "$SS" ] && SSO="-ss $SS"
