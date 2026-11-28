@@ -22,6 +22,16 @@ export LD_LIBRARY_PATH=/usr_root/lib:/lib:/usr/lib:/usr/X11R6/lib:/usr/dtvrec/li
 F="$1"; AT="${2:-0}"; SS="${3:-}"; ST="${4:-none}"; STARG="$ST"
 [ -r "$F" ] || { echo "usage: $0 <file> [audio_track|none] [start_s] [sub_track|none|auto|file.srt]" >&2; exit 1; }
 INFO=$($FF -hide_banner -i "$F" 2>&1)
+# ---- info panel text (subovl shows it on PLAYBACK INFO): /tmp/ub820run.info = title, video, subtitles;
+#      /tmp/ub820run.ainfo = "<track>\t<description>" per audio track. Latin-1 only (the overlay font).
+adesc(){ # $1 = ffmpeg "Stream ... Audio:" line
+  _c=$(echo "$1" | $BB sed -n 's/.*Audio: \([a-z0-9_]*\).*/\1/p'); _p=$(echo "$1" | $BB sed -n 's/.*Audio: [a-z0-9_]* (\([^)]*\)).*/\1/p')
+  _hz=$(echo "$1" | $BB grep -oE '[0-9]+ Hz' | $BB head -1 | $BB cut -d' ' -f1); _ch=$(echo "$1" | $BB sed -n 's/.* Hz, \([^,]*\),.*/\1/p')
+  case "$_c" in truehd) _n="Dolby TrueHD";; eac3) _n="Dolby Digital Plus";; ac3) _n="Dolby Digital";; dts) _n="DTS";; aac) _n=AAC;;
+    flac) _n=FLAC;; mp3) _n=MP3;; mp2) _n=MP2;; opus) _n=Opus;; vorbis) _n=Vorbis;; pcm_*) _n=LPCM;; *) _n=$_c;; esac
+  case "$_p" in *Atmos*|*DTS*|*TrueHD*) _n="$_p";; esac
+  printf '%s %s \302\267 %s kHz' "$_n" "$_ch" "$($BB awk -v h="${_hz:-0}" 'BEGIN{printf "%g", h/1000}')"; }
+: > /tmp/ub820run.ainfo
 VL=$(echo "$INFO" | $BB grep -m1 'Stream #.*Video:')
 [ -n "$VL" ] || { echo "no video stream" >&2; exit 2; }
 VC=$(echo "$VL" | $BB sed -n 's/.*Video: \([a-z0-9_]*\).*/\1/p')
@@ -34,8 +44,13 @@ case "$VC" in
   vc1)  CODEC=vc1;  VOPT="-c:v copy";;
   *)    CODEC=mpeg2
         case "$FPS" in 23.98|24|25|29.97|30|50|59.94|60) R="";; *) R="-r 30000/1001";; esac
-        SC=""; [ "${W:-0}" -gt 1920 ] && SC="-vf scale=1920:-2"
-        VOPT="-c:v mpeg2video -q:v 3 -g 15 $R $SC";;
+        # software MPEG-2 encode: 720p runs at ~2x real time on the 4 A53 cores, 1080p would be ~0.9x (2026-11-29, -O3 build
+        # no faster). Anything wider than 1280 is converted at 1280 wide (the TV upscales). UB820_SWMAXW overrides.
+        SC=""; [ "${W:-0}" -gt "${UB820_SWMAXW:-1280}" ] && SC="-vf scale=${UB820_SWMAXW:-1280}:-2 -sws_flags fast_bilinear"
+        # 2026-11-29 benchmark (720p Xvid, 60 s): old -q:v 3 -g 15 = 1.22x real time; intra-only + fastint DCT + 8 slices
+        # = 2.05x (the MPEG-2 encoder is the bottleneck, decode is ~10 %). UB820_SWOLD=1 = old settings.
+        if [ "${UB820_SWOLD:-0}" = 1 ]; then VOPT="-c:v mpeg2video -q:v 3 -g 15 $R $SC"
+        else VOPT="-c:v mpeg2video -q:v 5 -g 1 -bf 0 -dct fastint -slices 8 $R $SC"; fi;;
 esac
 # raw elementary-stream input (no container timestamps): give ffmpeg a frame rate and synthesise PTS/DTS
 RAWIN=""; if echo "$INFO" | $BB grep -qE '^Input #0, (hevc|h264|mpegvideo|mjpeg|cavsvideo),'; then
@@ -69,7 +84,10 @@ if [ "$AT" != none ] && [ "$AN" -gt 0 ]; then
     esac
     [ "$C2" = 1 ] && USE_LL=1
     [ "$C2" = 1 ] || case "$C" in
-      aac)  K=0; X="copy";;
+      # AAC is decoded by the player, but vcavsrv reports "PCM, no layout" and mocserver then sends 2ch PCM (downmix).
+      # Multichannel AAC -> Dolby Digital 5.1 keeps the surround (2026-11-29; AAC is lossy already). Stereo AAC is copied.
+      aac)  if echo "$AL" | $BB grep -qE 'Hz, (mono|stereo|1 channels|2 channels)'; then K=0; X="copy"
+            else K=1; CH=6; X="ac3 -b:a:$i 640k -ar:a:$i 48000 -ac:a:$i 6"; fi;;
       ac3)  K=1; X="copy";;
       eac3) K=8; X="copy";;
       mp2|mp3) K=2; X="copy";;
@@ -82,6 +100,10 @@ if [ "$AT" != none ] && [ "$AN" -gt 0 ]; then
     PID=$((4352+i)); AOPT="$AOPT -map 0:a:$i -c:a:$i $X -streamid $((i+1)):$PID"
     LANG=$(echo "$AL" | $BB sed -n 's/.*Stream #0:[0-9]*\(([a-z]*)\)\{0,1\}.*/\1/p')
     printf '%s 0x%x %s %s %s\n' "$i" "$PID" "$K" "$C" "$LANG" >> /tmp/ub820run.tracks
+    if [ "$C2" = 1 ]; then OD="bitstream (lossless)"; else case "$X" in
+      copy) case "$C" in ac3|eac3) OD="bitstream";; *) OD="decoded to PCM";; esac;;
+      *) OD="converted to Dolby Digital $([ "$CH" = 2 ] && echo 2.0 || echo 5.1)";; esac; fi
+    printf '%s\tAudio %s/%s%s: %s \302\273 %s\n' "$i" "$((i+1))" "$AN" "${LANG:+ $LANG}" "$(adesc "$AL")" "$OD" >> /tmp/ub820run.ainfo
     [ $i = "$AT" ] && { AC=$C; ACODEC=$K; APL="--apid $(printf 0x%x $PID) --acodec $K"; }
     i=$((i+1))
   done
@@ -126,7 +148,11 @@ SNAP=""; if echo "$INFO" | $BB grep -q '^Input #0, matroska' && [ "$VOPT" = "-c:
     # ffmpeg 7.1's matroska path gives B-frames DTS == PTS and its non-monotonic-DTS fix-up then mangles their PTS
     # (groups of frames 1 tick apart -> judder; 2026-11-28 capture). Rebuild DTS = first PTS + (N - 3) frames in the
     # demuxer's own (1 ms) time base: monotonic, <= PTS with 3 frames of reorder headroom; PTS left untouched.
+    # Starting mid-file (-ss: resume, seek, session renewal) on an open-GOP stream: the frames after the keyframe can be
+    # displayed up to ~5 frames BEFORE it, so N-3 puts their DTS after their PTS; ffmpeg 7.1 then "replaces by guess"
+    # (PTS/DTS 1 tick apart for the rest of the run = uneven, slow-looking motion; 2001, 2026-11-29). N-8 is clean there.
     VOPT="-c:v copy -bsf:v 'setts=dts=round((STARTPTS*TB+(N-3)*($FS))/TB)'"
+    VOPTS="-c:v copy -bsf:v 'setts=dts=round((STARTPTS*TB+(N-${UB820_DTSK:-8})*($FS))/TB)'"
     echo "ub820run: matroska: rebuilding video DTS on the $FS s frame grid" >&2
     # (old experiment, UB820_SNAP=2: second copy-only ffmpeg snapping PTS too; it made things worse)
     if [ "${UB820_SNAP:-1}" = 2 ]; then SID="-streamid 0:4113"; i=0; while [ $i -lt "${AN:-0}" ] && [ "$AT" != none ]; do SID="$SID -streamid $((i+1)):$((4352+i))"; i=$((i+1)); done
@@ -158,7 +184,7 @@ case "$ST" in ''|*[!0-9]*) ;; *)
       if [ -s $SRT ] && [ "$($BB cat $SRT.key 2>/dev/null)" = "$SUBKEY" ]; then echo "ub820run: subtitles: stream $ST ($SCODEC, $SLANG), cached $SRT" >&2
       else NICE=""; $BB nice -n 0 true 2>/dev/null && NICE="$BB nice -n 10"
         # whole-file demux (needed for seeks); runs alongside playback, the overlay picks cues up as they appear
-        SUBX="$NICE $FF -hide_banner -loglevel error -nostdin -y -i \"$F\" -map 0:s:$ST -flush_packets 1 -f srt $SRT"
+        SUBX="$NICE $FF -hide_banner -loglevel error -nostdin -y -i \"\$F\" -map 0:s:$ST -flush_packets 1 -f srt $SRT"
         echo "ub820run: subtitles: stream $ST ($SCODEC, $SLANG), extracting to $SRT in the background" >&2
       fi
     fi
@@ -170,13 +196,25 @@ if [ -n "$SUBFILE" ] && [ ! -x $BIN/subovl ]; then echo "ub820run: $BIN/subovl m
 # On-screen "Paused" label (subovl --osd). Without subtitles, run subovl on an empty file just for the label. UB820_OSD=0 = off.
 SUBOSD=""; if [ "${UB820_OSD:-1}" != 0 ] && [ -x $BIN/subovl ]; then SUBOSD=--osd
   [ -z "$SUBFILE" ] && { : > /tmp/ub820run.empty.srt; SUBFILE=/tmp/ub820run.empty.srt; }; fi
+case "$VC" in hevc) VN=HEVC;; h264) VN=H.264;; mpeg2video) VN=MPEG-2;; mpeg1video) VN=MPEG-1;; vc1) VN=VC-1;; mpeg4) VN="MPEG-4 ASP";;
+  *) VN=$(echo "$VC" | $BB tr a-z A-Z);; esac
+VP=$(echo "$VL" | $BB sed -n 's/.*Video: [a-z0-9_]* (\([^)]*\)).*/\1/p'); [ -n "$VP" ] && VN="$VN $VP"
+HDR=SDR; case "$VL" in *smpte2084*) HDR=HDR10;; *arib-std-b67*) HDR=HLG;; *", none,"*) HDR="";; esac   # none = pixel format unknown
+echo "$INFO" | $BB grep -q 'DOVI' && HDR="Dolby Vision"; [ -n "$HDR" ] && HDR=" $(printf '\302\267') $HDR"
+BR=$(echo "$INFO" | $BB sed -n 's/.*Duration:.*bitrate: \([0-9]*\) kb\/s.*/\1/p' | $BB head -1)
+VX=""; [ "${VOPT#-c:v copy}" = "$VOPT" ] && VX=" \302\273 converted to MPEG-2"
+SD="Subtitles: off"; case "$SUBFILE" in "") ;; /tmp/ub820run.empty.srt) ;; $SRT) SD="Subtitles: on (track $((ST+1)))";; *) SD="Subtitles: on (${SUBFILE##*/})";; esac
+T0=${F##*/}; T0=${T0%.*}
+printf '%s\nVideo: %s \302\267 %s \302\267 %s fps%s%s%s\n%s\n' "$T0" "$VN" "${RES%x*}$(printf '\303\227')${RES#*x}" "${FPS:-?}" "$HDR" \
+  "$([ -n "$BR" ] && $BB awk -v b="$BR" 'BEGIN{printf " \302\267 %.1f Mbit/s", b/1000}')" "$VX" "$SD" > /tmp/ub820run.info
 echo "ub820run: video=$VC ${W}x${H} -> $CODEC ($( [ "${VOPT#-c:v copy}" != "$VOPT" ] && echo copy || echo transcode)), audio[$AT]=${AC:-none} -> ${ACODEC:-none}, $MODE" >&2
 # Pin the streaming ffmpeg to CPU 2 when video is copied (software video transcodes need all cores): with ffmpeg free to run on the cores
 # vcavsrv's decoder threads use, live audio transcoding made the video stall ~0.3 s every ~5 s (2026-11-28; nice and
 # SCHED_IDLE did not help, pinning did: 0 dips in 60 s). UB820_FFRUN overrides the runlow options ("" = no pinning).
 FFR=${UB820_FFRUN-$( [ "${VOPT#-c:v copy}" != "$VOPT" ] && echo "-c 0x4")}   # transcode: all cores (pinned it fell behind)
 [ -n "$FFR" ] && [ -x $BIN/runlow ] && FFX="$BIN/runlow $FFR $FF"
-CMD="$FFX -hide_banner -loglevel error -nostdin $SSO $RAWIN $DECOPT -i \"$F\" -map 0:v:0 $VOPT $AOPT -f mpegts -mpegts_flags +resend_headers -streamid 0:4113 -pcr_period 20 -$SNAP"
+[ -n "$SSO" ] && [ -n "${VOPTS:-}" ] && VOPT0=$VOPTS || VOPT0=$VOPT
+CMD="$FFX -hide_banner -loglevel error -nostdin $SSO $RAWIN $DECOPT -i \"\$F\" -map 0:v:0 $VOPT0 $AOPT -f mpegts -mpegts_flags +resend_headers -streamid 0:4113 -pcr_period 20 -$SNAP"
 [ -n "${UB820_TEE:-}" ] && CMD="$CMD | $BB head -c ${UB820_TEEMAX:-120000000} | $BB tee $UB820_TEE"   # test knob: capture what ub820play gets
 if [ -n "${UB820_DRY:-}" ]; then echo "$CMD | $PL --codec $CODEC $MODE $APL -"
   [ -n "$SUBX" ] && echo "$SUBX &"; [ -n "$SUBFILE" ] && echo "$BIN/subovl \"$SUBFILE\" ${UB820_SUBOPT:-} &"; exit 0; fi
@@ -194,7 +232,12 @@ start_keys(){ [ "${UB820_KEYS:-1}" != 0 ] && [ -x $BIN/ub820keys ] || return 0
   $BIN/ub820keys --log /tmp/ub820keys.log < /dev/null > /dev/null 2>&1 & KEYPID=$!; }
 stop_keys(){ [ -n "$KEYPID" ] || return 0; kill "$KEYPID" 2>/dev/null; wait "$KEYPID" 2>/dev/null; KEYPID=""; }
 # ---- ub820keys END ----
-cleanup(){ stop_keys; stop_subs; stop_extract; [ "${USE_LL:-0}" = 1 ] && $BB umount /usr/local/bin/vcavsrv 2>/dev/null; }   # ub820keys: +stop_keys
+# output clock family restore (see "output clock" below): only on a real stop, never on a seek restart
+restore_tvs(){ [ -f /tmp/ub820run.tvs ] && [ -x $BIN/mocset ] || return 0
+  [ "${KEEP_TVS:-0}" = 1 ] || [ -f /tmp/ub820run.nohome ] && return 0
+  v=$($BB cat /tmp/ub820run.tvs); $BB rm -f /tmp/ub820run.tvs
+  case "$v" in 0|1|2) $BIN/mocset 0x1b=$v >/dev/null 2>&1; echo "ub820run: output clock restored (0x1b=$v)" >&2;; esac; }
+cleanup(){ stop_keys; stop_subs; stop_extract; [ -n "${VBIN:-}" ] && $BB umount -l "${VREAL:-/usr/local/bin/vcavsrv}" 2>/dev/null; restore_tvs; }   # ub820keys: +stop_keys
 trap cleanup EXIT
 trap 'exit 143' TERM INT HUP
 # ---- native-player recovery BEGIN (findings/native-player-recovery.md) ----
@@ -258,16 +301,44 @@ if [ -n "$SUBX" ]; then $BB rm -f $SRT $SRT.key; eval "exec $SUBX" < /dev/null &
 # Session renewal: vcavsrv allows ~300 transfers per session (~1.26 GB with 4 MiB writes). ub820play stops cleanly at
 # the limit with rc 12 and records its position; restart from there (a few seconds' gap, home routing restored between).
 # Experimental lossless passthrough: bind-mount the patched vcavsrv for this playback only (RAM; undone on exit/reboot)
-if [ "${USE_LL:-0}" = 1 ]; then
-  $BB grep -q ' /usr/local/bin/vcavsrv ' /proc/mounts || $BB mount --bind ${UB820_LLBIN:-$BIN/vcavsrv.lossless} /usr/local/bin/vcavsrv
-  echo "ub820run: LOSSLESS passthrough (patched vcavsrv bound)" >&2
-  # (unmounted by cleanup() on exit)
+# Patched vcavsrv for this playback only (bind mount in RAM; undone on exit/reboot):
+#  * lossless mode: vcavsrv.ll2_*/ll_all (real audio coding type; findings/hd-audio-output.md)
+#  * otherwise: vcavsrv.v24 = stock + 4 bytes (video class table 0x1dc70: 1080p/2160p 23.976/24 -> class 8) so the
+#    first-picture report keeps the film's real 24p VideoFormat code and mocserver outputs 2160p24 instead of 50p
+#    (findings/video-24p.md). The ll builds carry the same 4 bytes. UB820_24P=0 = stock vcavsrv for non-lossless plays.
+VBIN=""
+if [ "${USE_LL:-0}" = 1 ]; then VBIN=${UB820_LLBIN:-$BIN/vcavsrv.lossless}
+elif [ "${UB820_24P:-0}" = 1 ] && [ -x $BIN/vcavsrv.v24 ]; then VBIN=$BIN/vcavsrv.v24; fi   # 24p: opt-in (jerky on 4KOTT, 2026-11-29)
+# always drop a leftover bind mount first (a killed run skips cleanup; it would keep the old build for every later play)
+# /usr/local/bin/vcavsrv is a link to /usr2/bin/vcavsrv: /proc/mounts shows the real path. -l: a vcavsrv still running
+# from an older session keeps its copy; new execs get whatever is mounted now.
+VREAL=$($BB readlink -f /usr/local/bin/vcavsrv); [ -n "$VREAL" ] || VREAL=/usr/local/bin/vcavsrv
+while $BB grep -q " $VREAL " /proc/mounts; do $BB umount -l "$VREAL" 2>/dev/null || break; done
+if [ -n "$VBIN" ]; then
+  $BB mount --bind "$VBIN" /usr/local/bin/vcavsrv
+  echo "ub820run: vcavsrv = ${VBIN##*/} (bind mount)" >&2
 fi
 BASE=${SS:-0}; N=0
 $BB rm -f /tmp/ub820run.nohome
 printf '%s\n%s\n%s\n' "$F" "$AT" "$STARG" > /tmp/ub820run.cur
 # duration (s) for the web remote's progress bar and seek clamp
 echo "$INFO" | $BB sed -n 's/.*Duration: \([0-9]*\):\([0-9]*\):\([0-9.]*\),.*/\1 \2 \3/p' | $BB head -1 | $BB awk '{printf "%.1f\n", $1*3600+$2*60+$3}' > /tmp/ub820run.dur
+# ---- output clock per film (2026-11-29, user-approved): mocserver's RAM-only 0x1b TV-system family (0 NTSC, 1 PAL),
+# set through /tmp/mocset (which refuses any other attribute). 24/30/60-family films -> NTSC: 23.976 fps goes out at
+# 59.94 Hz with an even 3:2 cadence (user: smoother than the uneven 24-on-50 hitch). 25/50 -> PAL. Panasonic's own
+# USB player switches the same way. The original value is restored at the final stop, kept across seek restarts.
+# UB820_60HZ=0 = leave the clock alone.
+TVS=""; case "$FPS" in 23.98|23.976|24|29.97|30|59.94|60) TVS=0;; 25|50) TVS=1;; esac
+if [ "${UB820_60HZ:-1}" != 0 ] && [ -n "$TVS" ] && [ -x $BIN/mocset ]; then
+  CUR=$($BIN/mocset get 0x1b 2>/dev/null | $BB sed -n 's/.*0x1b=\(-\{0,1\}[0-9]*\).*/\1/p')
+  if [ "$TVS" = 0 ] && [ ! -f /tmp/ub820run.tvs ] && [ -n "$CUR" ] && [ "$CUR" != 0 ]; then echo "$CUR" > /tmp/ub820run.tvs; fi
+  if [ -n "$CUR" ] && [ "$CUR" != "$TVS" ]; then
+    $BIN/mocset 0x1b=$TVS >/dev/null 2>&1
+    echo "ub820run: output clock -> $([ "$TVS" = 0 ] && echo 'NTSC (59.94 Hz)' || echo 'PAL (50 Hz)') for ${FPS} fps" >&2
+    $BB sleep 2                   # let HDMI re-sync before the player starts
+  fi
+  [ "$TVS" = 1 ] && $BB rm -f /tmp/ub820run.tvs
+fi
 start_keys                        # ub820keys: remote control on
 while :; do
   echo "$BASE" > /tmp/ub820run.base
@@ -281,12 +352,13 @@ while :; do
   [ -n "$POS" ] || break
   BASE=$($BB awk -v b="$BASE" -v p="$POS" 'BEGIN{printf "%.3f", b+p}')
   echo "ub820run: renewing session at ${BASE}s" >&2
-  CMD="$FFX -hide_banner -loglevel error -nostdin -ss $BASE $RAWIN $DECOPT -i \"$F\" -map 0:v:0 $VOPT $AOPT -f mpegts -mpegts_flags +resend_headers -streamid 0:4113 -pcr_period 20 -$SNAP"
+  CMD="$FFX -hide_banner -loglevel error -nostdin -ss $BASE $RAWIN $DECOPT -i \"\$F\" -map 0:v:0 ${VOPTS:-$VOPT} $AOPT -f mpegts -mpegts_flags +resend_headers -streamid 0:4113 -pcr_period 20 -$SNAP"
   [ "$MODE" = --hd ] && [ -x $BIN/flipclear ] && $BIN/flipclear >/dev/null 2>&1
 done
 # 4K sessions tear the home UI down (4KOTT use case); bring it back: AM "go home" (42004) + ACEMGR ONPLAY.
 stop_keys                         # ub820keys: remote control off before the home screen comes back
 # (skipped when the web remote / ub820keys restarts us at once for a seek: /tmp/ub820run.nohome)
-if [ -f /tmp/ub820run.nohome ]; then $BB rm -f /tmp/ub820run.nohome
-elif [ "$MODE" = --4k ] && [ -x $BIN/homerestore ]; then $BIN/homerestore >> /tmp/homerestore.log 2>&1; fi
+if [ -f /tmp/ub820run.nohome ]; then KEEP_TVS=1; $BB rm -f /tmp/ub820run.nohome
+elif [ "$MODE" = --4k ] && [ -x $BIN/homerestore ]; then $BIN/homerestore >> /tmp/homerestore.log 2>&1; restore_tvs
+else restore_tvs; fi
 exit $RC

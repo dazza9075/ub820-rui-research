@@ -60,7 +60,7 @@
 #define LOSD0_BUS ((unsigned)(LOSD0_PHYS - BUSOFF))      /* 0x21FF0000 */
 #define GS_BUF_A 0x21010000u                            /* gserver's LOSD1 front/back */
 #define GS_BUF_B 0x217fc000u
-#define MAXLINES 3
+#define MAXLINES 8
 
 static volatile sig_atomic_t g_stop;
 static void onsig(int s){ (void)s; g_stop = 1; }
@@ -86,7 +86,8 @@ static struct {
     double render_at; const char* out; const char* text;    /* HOST test */
     int osd;                                                 /* --osd: "Paused" in the top slot while paused */
 } O;
-static int g_osd_paused;
+static char g_osd[1536];       /* top-slot OSD text ("" = none): pause / seek position / info panel */
+static float g_bar = -1;        /* progress bar under the OSD text, 0..1 (< 0 = none) */
 
 /* ---------------------------------------------------------------------------------------------------- */
 /* file helpers                                                                                         */
@@ -388,8 +389,11 @@ static int compose(const char* text, int top, tile* T){
     int lineh = (int)lroundf(O.size * 1.22f);
     int asc = (int)ceilf(g_asc), desc = (int)ceilf(g_desc);
     int bw = (int)ceilf(widest) + 2 * pad, bh = pad + asc + (nl - 1) * lineh + desc + pad;
+    int barw = 0, barh = 0, bary = 0, wantbar = top && g_bar >= 0 && g_osd[0];
+    if(wantbar){ barw = FBW * 40 / 100; barh = O.size / 4 < 8 ? 8 : O.size / 4; if(bw < barw + 2 * pad) bw = barw + 2 * pad; }
     if(bw > FBW) bw = FBW;
-    if(bh > FBH / 2) bh = FBH / 2;
+    if(bh > FBH * 6 / 10) bh = FBH * 6 / 10;
+    if(wantbar){ bary = bh - pad + barh / 2; bh += barh * 2; }
     unsigned char* cov = calloc((size_t)bw * (size_t)bh, 1);
     unsigned char* blk = calloc((size_t)bw * (size_t)bh, 1);
     for(int k = 0; k < nl; k++){
@@ -401,6 +405,8 @@ static int compose(const char* text, int top, tile* T){
         }
     }
     free(G);
+    if(wantbar){ int x0 = (bw - barw) / 2, xd = x0 + (int)lroundf(barw * (g_bar > 1 ? 1 : g_bar));
+        for(int y = bary; y < bary + barh && y < bh; y++) for(int x = x0; x < x0 + barw; x++) cov[y * bw + x] = x < xd ? 255 : 70; }
     /* outline: soft disc dilation of the fill coverage, radius R (weight 1 inside R, linear falloff to R+1) */
     for(int dy = -R - 1; dy <= R + 1; dy++) for(int dx = -R - 1; dx <= R + 1; dx++){
         float dist = sqrtf((float)(dx * dx + dy * dy)); float wgt = (float)R + 1.f - dist; if(wgt <= 0) continue; if(wgt > 1) wgt = 1;
@@ -609,7 +615,7 @@ static char* active_text(double t, int top, uint32_t* key){
 static void update_slots(double t){
     for(int sl = 0; sl < 2; sl++){
         uint32_t key = 0; char* txt = t >= 0 ? active_text(t, sl, &key) : 0;
-        if(sl == 1 && g_osd_paused){ free(txt); txt = strdup("Paused"); key = 0x5a5a0001u; }
+        if(sl == 1 && g_osd[0]){ free(txt); txt = strdup(g_osd); key = (fnv(g_osd, 2166136261u) ^ (uint32_t)(g_bar * 1000.f + 7.f)) | 1; }
         slot* s = &g_slot[sl];
         if(key == s->key){ free(txt); continue; }
         if(txt){
@@ -620,6 +626,55 @@ static void update_slots(double t){
         } else { if(s->shown) LV("t=%.3f %s: clear", t, sl ? "top" : "bottom"); slot_show(s, 0); }
         s->key = key; free(txt);
     }
+}
+
+/* ---------------------------------------------------------------------------------------------------- */
+/* OSD (--osd): files written by ub820run.sh / ub820keys                                                */
+static int rdsmall(const char* path, char* b, int cap){
+    int fd = open(path, O_RDONLY | O_CLOEXEC); if(fd < 0){ b[0] = 0; return 0; }
+    int n = (int)read(fd, b, cap - 1); close(fd); if(n < 0) n = 0; b[n] = 0; return n; }
+static void hms(double t, char* o, size_t cap){
+    long s = t < 0 ? 0 : (long)t; if(s >= 3600) snprintf(o, cap, "%ld:%02ld:%02ld", s / 3600, s / 60 % 60, s % 60);
+    else snprintf(o, cap, "%ld:%02ld", s / 60, s % 60); }
+#define INFO_FLAG "/tmp/ub820osd.info.on"
+#define INFO_SECS 20
+static int info_wanted(void){ struct stat sb; return stat(INFO_FLAG, &sb) == 0 && realnow() - (sb.st_mtim.tv_sec + sb.st_mtim.tv_nsec * 1e-9) < INFO_SECS; }
+/* build g_osd/g_bar. pos = film position (s, no subtitle offset), mode: 0 none, 1 paused, 2 playing */
+static void build_osd(double pos, int mode, int seek_flash){
+    g_osd[0] = 0; g_bar = -1;
+    if(!O.osd || mode == 0) return;
+    char dur_s[32] = "", b[64], tl[96]; double dur = 0;
+    if(rdsmall("/tmp/ub820run.dur", b, sizeof b)) dur = strtod(b, 0);
+    char ps[32]; hms(pos, ps, sizeof ps); if(dur > 0){ hms(dur, dur_s, sizeof dur_s); g_bar = (float)(pos / dur); }
+    snprintf(tl, sizeof tl, "%s%s%s%s", mode == 1 ? "Paused   " : "", ps, dur > 0 ? " / " : "", dur_s);
+    if(info_wanted()){
+        char info[700], ai[2048], cur[256], aline[300] = "Audio: off";
+        rdsmall("/tmp/ub820run.info", info, sizeof info); rdsmall("/tmp/ub820run.ainfo", ai, sizeof ai); rdsmall("/tmp/ub820run.cur", cur, sizeof cur);
+        char* l2 = strchr(cur, '\n'); int trk = -1; if(l2 && l2[1] >= '0' && l2[1] <= '9') trk = atoi(l2 + 1);
+        for(char* p = ai; trk >= 0 && *p; ){ char* e = strchr(p, '\n'); if(e) *e = 0;
+            if(atoi(p) == trk && strchr(p, '\t')){ snprintf(aline, sizeof aline, "%s", strchr(p, '\t') + 1); break; }
+            if(!e) break; p = e + 1; }
+        /* HDMI output snapshot (ub820keys runs mocmon when the panel opens): "0xef=68 0x9e=0 0x9f=3 0xa1=1" */
+        char hm[160], hl[160] = ""; if(rdsmall("/tmp/ub820osd.hdmi", hm, sizeof hm)){
+            const char* q; int ef = -1, ce = -1, ch = -1, bs = -1;
+            if((q = strstr(hm, "0xef="))) ef = atoi(q + 5); if((q = strstr(hm, "0x9e="))) ce = atoi(q + 5);
+            if((q = strstr(hm, "0x9f="))) ch = atoi(q + 5); if((q = strstr(hm, "0xa1="))) bs = atoi(q + 5);
+            const char* res = ef < 0 ? "?" : (ef & 0x40) ? "2160p" : (ef & 0x20) ? "1080p" : "?";
+            int r = ef < 0 ? 0 : ef & 0x1f; const char* hz = r == 1 ? "60" : r == 2 ? "50" : r == 4 ? "24" : r == 8 ? "30" : r == 16 ? "25" : "?";
+            const char* au; char pcm[24];
+            if(bs == 1) au = ce == 0 ? "Dolby Digital bitstream" : ce == 9 ? "Dolby Digital Plus bitstream" : ce == 6 ? "Dolby TrueHD bitstream" :
+                             ce == 8 ? "DTS-HD MA bitstream" : ce == 7 ? "DTS-HD HRA bitstream" : ce == 4 ? "DTS bitstream" : "bitstream";
+            else { snprintf(pcm, sizeof pcm, "PCM %s", ch == 0 ? "2.0" : ch == 3 ? "5.1" : ch == 5 ? "7.1" : ""); au = pcm; }
+            snprintf(hl, sizeof hl, "HDMI out: %s %s Hz \302\267 %s", res, hz, au); }
+        /* info = title \n video \n subtitles: insert the audio line before the subtitle line */
+        char* nl1 = strchr(info, '\n'); char* nl2 = nl1 ? strchr(nl1 + 1, '\n') : 0;
+        if(nl2){ *nl2 = 0; char* subs = nl2 + 1; size_t sl = strlen(subs); while(sl && subs[sl-1] == '\n') subs[--sl] = 0;
+            snprintf(g_osd, sizeof g_osd, "%s\n%s\n%s%s%s\n%s", info, aline, hl[0] ? hl : "", hl[0] ? "\n" : "", subs, tl); }
+        else snprintf(g_osd, sizeof g_osd, "%s\n%s", aline, tl);
+        return;
+    }
+    if(mode == 1 || seek_flash) snprintf(g_osd, sizeof g_osd, "%s", tl);
+    else g_bar = -1;
 }
 
 /* ---------------------------------------------------------------------------------------------------- */
@@ -707,6 +762,7 @@ int main(int argc, char** argv){
        pc == 1 ? "-> LOSD0" : "left alone");
 
     double next_plane = mono() + 1.0, next_reload = mono() + 1.0, done_t = 0, anchor_t = 0, anchor_pos = 0;
+    double first_show = 0; int seek_session = 0;
     int live_seen = 0; char last_state[32] = ""; double last_pos = -1, last_mtime = 0; const char* why = "signal";
     double tick = mono();
     while(!g_stop){
@@ -725,7 +781,6 @@ int main(int argc, char** argv){
             playing = !strcmp(st.state, "playing") || !strcmp(st.state, "draining");
             paused = !strcmp(st.state, "playing-paused") || !strcmp(st.state, "draining-paused");
             show = (playing || paused) && st.has_pos;
-            g_osd_paused = O.osd && paused;
             if(show && (st.mtime != last_mtime) && (st.pos != last_pos || strcmp(st.state, last_state))){
                 double age = realnow() - st.mtime; if(age < 0) age = 0; if(age > 0.5) age = 0.5;
                 anchor_pos = st.pos; anchor_t = now - (playing ? age : 0);
@@ -734,11 +789,13 @@ int main(int argc, char** argv){
             if(strcmp(st.state, last_state)){ if(!show) LV("state %s", st.state); memcpy(last_state, st.state, sizeof last_state); }
             last_pos = st.pos; last_mtime = st.mtime;
         }
-        double t = -1;
+        double t = -1, film = 0;
         if(show){
             double ex = (playing && anchor_pos > 0) ? now - anchor_t : 0; if(ex < 0) ex = 0; if(ex > 1.5) ex = 1.5;
-            t = read_base() + anchor_pos + ex + O.offset;
+            film = read_base() + anchor_pos + ex; t = film + O.offset;
+            if(!first_show){ first_show = now; seek_session = read_base() > 1.0; }
         }
+        build_osd(film, !show ? 0 : paused ? 1 : 2, seek_session && first_show && now - first_show < 4.0);
         uint32_t k0 = g_slot[0].key, k1 = g_slot[1].key;
         update_slots(t);
         if(k0 == g_slot[0].key && k1 == g_slot[1].key)

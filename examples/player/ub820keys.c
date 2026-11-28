@@ -91,7 +91,7 @@ static void wts(void){
 static long now_ms(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000L + t.tv_nsec / 1000000; }
 
 /* ---------------------------------------------------------------- key table (AM key codes, verified by LAN injection) */
-enum { A_NONE, A_TOGGLE, A_PAUSE, A_RESUME, A_STOP, A_SEEK_S, A_SEEK_B, A_AUDIO };
+enum { A_NONE, A_TOGGLE, A_PAUSE, A_RESUME, A_STOP, A_SEEK_S, A_SEEK_B, A_AUDIO, A_INFO };
 struct key { unsigned code; const char* name; int act; int dir; };
 static const struct key KEYS[] = {
     { 0x06,    "PAUSE",       A_TOGGLE, 0 }, { 0x0a, "PLAY", A_RESUME, 0 }, { 0x82, "OK", A_TOGGLE, 0 },
@@ -107,10 +107,10 @@ static const struct key KEYS[] = {
     { 0x80029, "SEARCH_FWD4", A_SEEK_B, 1 }, { 0x8002a, "SEARCH_FWD5", A_SEEK_B, 1 },
     { 0x8001c, "SEARCH_REV1", A_SEEK_B, -1 }, { 0x8001d, "SEARCH_REV2", A_SEEK_B, -1 }, { 0x8001e, "SEARCH_REV3", A_SEEK_B, -1 },
     { 0x8001f, "SEARCH_REV4", A_SEEK_B, -1 }, { 0x80020, "SEARCH_REV5", A_SEEK_B, -1 },
-    { 0x33,    "AUDIO",       A_AUDIO,  0 },
+    { 0x33,    "AUDIO",       A_AUDIO,  0 }, { 0x125, "PLAYBACK_INFO", A_INFO, 0 },
     /* logged only */
     { 0x85, "UP", A_NONE, 0 }, { 0x86, "DOWN", A_NONE, 0 }, { 0x80, "MENU", A_NONE, 0 }, { 0x9b, "TITLE", A_NONE, 0 },
-    { 0x150, "POPUP_MENU", A_NONE, 0 }, { 0x125, "OSD", A_NONE, 0 }, { 0x140, "BLUE?", A_NONE, 0 }, { 0x141, "RED", A_NONE, 0 },
+    { 0x150, "POPUP_MENU", A_NONE, 0 }, { 0x140, "BLUE?", A_NONE, 0 }, { 0x141, "RED", A_NONE, 0 },
     { 0x142, "GREEN?", A_NONE, 0 }, { 0x143, "YELLOW?", A_NONE, 0 },
 };
 static const struct key* key_find(unsigned code){
@@ -130,7 +130,7 @@ static long pgsz;
 
 /* ptrace blocking state */
 static int tr_on, o_block = 1; static pid_t guard_pid = -1;
-static unsigned BLK[8] = { 0x0a }; static int NBLK = 1;
+static unsigned BLK[8] = { 0x0a, 0x125 }; static int NBLK = 2;   /* PLAY, PLAYBACK INFO: ours only */
 static int pend; static unsigned pend_key, pend_type, pend_blk;
 
 static int seek_pending; static long seek_delta, seek_due_ms; static int seek_fired;
@@ -178,6 +178,21 @@ static void do_pause(int want){   /* want: 1 pause, 0 resume, -1 toggle */
         paused = strstr(st, "-paused") != 0; }
     int p = want < 0 ? !paused : want;
     if(ctl_send(p ? "pause" : "resume") == 0) paused_guess = p;
+}
+/* PLAYBACK INFO: toggle subovl's info panel (it shows while this file exists and is < 20 s old) */
+#define INFO_FLAG "/tmp/ub820osd.info.on"
+static void do_info(void){
+    struct stat sb; int on = stat(INFO_FLAG, &sb) == 0 && time(0) - sb.st_mtime < 20;
+    unlink(INFO_FLAG);
+    if(!on){ int fd = open(INFO_FLAG, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if(fd >= 0) close(fd);
+        /* one read-only snapshot of mocserver's HDMI output (video format/rate, audio coding/channels/bitstream)
+         * for the panel's "HDMI out" line (subovl parses /tmp/ub820osd.hdmi). Detached; LD_LIBRARY_PATH is inherited. */
+        pid_t p = fork();
+        if(p == 0){ setsid();
+            char* av[] = { "/bin/busybox", "sh", "-c",
+                "/tmp/mocmon 0xef 0x9e 0x9f 0xa1 > /tmp/ub820osd.hdmi.new 2>/dev/null && /bin/busybox mv /tmp/ub820osd.hdmi.new /tmp/ub820osd.hdmi", 0 };
+            execv(av[0], av); _exit(127); } }
+    wts(); w(on ? "info panel off\n" : "info panel on\n");
 }
 static void do_audio(void){
     char tr[1024], st[512];
@@ -247,6 +262,7 @@ static void on_key(unsigned code, unsigned type){
     case A_RESUME: do_pause(0); break;
     case A_STOP:   seek_pending = 0; ctl_send("stop"); break;
     case A_AUDIO:  do_audio(); break;
+    case A_INFO:   do_info(); break;
     case A_SEEK_S: case A_SEEK_B:
         if(!seek_pending){ seek_pending = 1; seek_delta = 0; }
         seek_delta += k->dir * (k->act == A_SEEK_S ? o_seek : o_bigseek);
