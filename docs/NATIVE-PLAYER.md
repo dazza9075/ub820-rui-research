@@ -38,15 +38,28 @@ Measured with a decoder-clock log (`UB820_ELLOG`). A stall shows up as the elaps
 The 4KOTT route tears down the home UI, so no app gets the remote's keys. Every key source ends in one router inside apl_mgr: IR (`/dev/dtvrec/rmcd`), CEC and LAN.
 - `examples/player/ub820keys.c` opens a **perf hardware breakpoint** (`PERF_TYPE_BREAKPOINT`, execute) on that router instruction in every apl_mgr thread.
 - At each hit it reads the key code from apl_mgr's memory (`/proc/<pid>/mem`) and maps it to player commands.
-- Nothing in apl_mgr is patched and there is no ptrace; the breakpoint vanishes when the daemon exits.
 - It refuses to attach unless the instruction bytes match the expected firmware build.
+- **PLAY needs blocking.** apl_mgr also hands PLAY to Panasonic's media manager, which shows an "insert media" dialog and then takes the screen back.
+  - A perf breakpoint is asynchronous, and the router re-reads the key a few instructions later, so it cannot stop this.
+  - So the key thread (apl_mgr's main thread) is **ptrace**d with a hardware breakpoint (compat `PTRACE_SETHBPREGS`).
+  - At each stop a blocked key is rewritten in memory to one apl_mgr ignores. The daemon then steps over with a second breakpoint slot.
+  - apl_mgr's code is never patched.
+- **Safety.** A ptrace breakpoint left armed after the tracer dies is *not* removed by the kernel: the next key SIGTRAP-kills apl_mgr (tested on a dummy).
+  - The daemon clears it on every exit path, including crash signals.
+  - A guardian child (`PR_SET_PDEATHSIG`) clears it if the daemon is SIGKILLed. Tested live.
+  - Test tools: `bptest.c`, `bpclear.c`.
+- `subovl --osd` shows "Paused" while paused. The launcher always runs subovl, pinned to CPU 2.
 
 ## Lossless audio: why it came out as stereo PCM
 mocserver (its AVIOLIB code) decides bitstream vs PCM and the channel count per output, from the stream attributes the player reports.
 - vcavsrv reports only fs and a coding type: AC-3 → Dolby, E-AC-3 → its own value, **everything else → PCM**. It sends no channel layout.
 - So DTS-HD MA and TrueHD are announced as PCM with no layout, and every output becomes a 2-channel downmix.
 - Changing the reported coding-type constant in vcavsrv's report function changes what mocserver does. For DTS-HD MA the console shows the IEC output switching from `pcm 2D` to `dts`.
-- The console line `[AVIOLIB]H(..)I(..)A(..)` decodes as `(path|coding,fs,channels)` for HDMI, IEC and analogue. It predicted both observed AVR results (DD 5.1 and stereo PCM).
+- The console line `[AVIOLIB]H(..)I(..)A(..)` decodes as `(path|coding,fs,channels)` for HDMI, IEC and analogue.
+- **Correction (BD-disc comparison):** that line is not the HDMI output.
+  - On a 4K disc, mocserver's monitor attributes show what the disc player sets: HDMIOUT coding type 6 (TrueHD) or 8 (DTS-HD MA), the bitstream flag, and 7.1 for TrueHD.
+  - With the patched coding type, our playback still reads HDMIOUT = PCM, 2ch, and the soundbar shows stereo PCM.
+  - So the coding-type patch alone is not enough. What drives HDMIOUT is still open.
 
 ## Files (`examples/player/`)
 
@@ -55,7 +68,8 @@ mocserver (its AVIOLIB code) decides bitstream vs PCM and the channel count per 
 | `ub820play.c` | the player: TS from file or stdin, PMT autodetect, PCR pacing, A/V start, ctl FIFO (stop/pause/resume/audio), status file, watchdog, clean teardown |
 | `ub820run.sh` | launcher: probe with ffmpeg; copy or transcode video (MPEG-2 for codecs the HW can't do) and audio (AC-3 for DTS/TrueHD/...); all audio tracks on separate PIDs; subtitles; session renewal; home restore |
 | `media.cgi` | LAN web remote (busybox httpd): library, now-playing with live position, pause/seek/stop, audio-track switch |
-| `ub820keys.c` | remote-control keys during playback via a perf hardware breakpoint in apl_mgr's key router |
+| `ub820keys.c` | remote-control keys during playback via hardware breakpoints in apl_mgr's key router (perf to observe; ptrace on the key thread to hide PLAY from apl_mgr; guardian child) |
+| `bptest.c`, `bpclear.c` | ptrace hardware-breakpoint test, and clearing a breakpoint left armed |
 | `keyinj.c` | inject a remote key into apl_mgr (used to close Panasonic's own player before ours starts) |
 | `runlow.c` | run a command with CPU affinity / SCHED_IDLE / nice (used to pin the streaming ffmpeg) |
 | `mocaprobe.c` | read-only libmoc probe of HDMI/audio monitor attributes |

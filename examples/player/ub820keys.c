@@ -13,7 +13,7 @@
  * even SIGKILL). The code at 0x34e50 is checked first; on any other apl_mgr build we refuse to run.
  *
  * Actions (press events only):
- *   PAUSE, PLAY, OK/SELECT       -> pause toggle ("pause"/"resume" on /tmp/ub820play.ctl)
+ *   PAUSE, OK/SELECT -> pause toggle; PLAY -> resume ("pause"/"resume" on /tmp/ub820play.ctl)
  *   PAUSE_ON / PAUSE_OFF codes   -> pause / resume
  *   STOP, RETURN, EXIT, HOME     -> "stop" (ub820run.sh then runs homerestore = home screen back)
  *   RIGHT / LEFT                 -> seek +30 / -30 s
@@ -21,6 +21,16 @@
  *   AUDIO                        -> next audio track from /tmp/ub820run.tracks ("audio <pid> <codec>")
  *   Seeks are debounced (presses within --debounce ms add up), then run detached exactly like the web remote:
  *   QUERY_STRING=seek=<delta> /tmp/mediaweb/cgi-bin/media (stops this session, restarts ub820run.sh there).
+ *
+ * BLOCKING (2026-11-28 PM): the IR PLAY key also reaches AM's own handler (apl_medm: "insert media" dialog,
+ * which then tore down our video). The perf breakpoint cannot change that: the router reads [r0+0xe4] a few
+ * instructions later (0x34eee). So AM's MAIN thread (the key thread) is now traced with ptrace instead: a
+ * ptrace hardware breakpoint at 0x34e54 stops it for a moment, a blocked key (default PLAY 0x0a) is rewritten
+ * to PAUSE 0x06 (which AM silently drops in this state), the breakpoint moves to 0x34e56 to step over, then
+ * back. Other AM threads keep the perf breakpoint (logging only). Safety: a ptrace breakpoint left armed after
+ * the tracer dies would SIGTRAP-kill AM on the next key (verified on a dummy), so: normal exit and crash
+ * signals clear it and detach; a guardian child (PR_SET_PDEATHSIG) clears it if we are SIGKILLed.
+ * --no-block (or --learn) = old perf-only behaviour; --block 0xa,0x0 = keys to hide from AM.
  *
  * Usage: ub820keys [--learn] [--log FILE] [--seek S] [--bigseek S] [--debounce MS] [--no-ppid-watch]
  *   --learn          log key codes only, take no action
@@ -42,6 +52,8 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -54,6 +66,10 @@
 #define AM_CHK_ADDR  0x34e50u
 static const unsigned char AM_CHK[8] = { 0xd0, 0xf8, 0xe0, 0x10, 0xcc, 0x1e, 0x01, 0x29 }; /* ldr.w r1,[r0,#0xe0]; subs r4,r1,#3; cmp r1,#1 */
 #define OFF_KEY      0xe4u
+#define BLOCK_TO     0x06u                    /* PAUSE: AM drops it silently while our playback runs */
+#define HBP_GET      29                       /* (COMPAT_)PTRACE_GETHBPREGS */
+#define HBP_SET      30
+#define BP_ON        0x65u                    /* len 2 (Thumb) <<5 | exec | user <<1 | enable */
 #define NPG          2                        /* ring buffer data pages per event */
 #define MAXEV        32
 
@@ -78,7 +94,7 @@ static long now_ms(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 enum { A_NONE, A_TOGGLE, A_PAUSE, A_RESUME, A_STOP, A_SEEK_S, A_SEEK_B, A_AUDIO };
 struct key { unsigned code; const char* name; int act; int dir; };
 static const struct key KEYS[] = {
-    { 0x06,    "PAUSE",       A_TOGGLE, 0 }, { 0x0a, "PLAY", A_TOGGLE, 0 }, { 0x82, "OK", A_TOGGLE, 0 },
+    { 0x06,    "PAUSE",       A_TOGGLE, 0 }, { 0x0a, "PLAY", A_RESUME, 0 }, { 0x82, "OK", A_TOGGLE, 0 },
     { 0x80030, "PAUSE_ON",    A_PAUSE,  0 }, { 0x80031, "PAUSE_OFF", A_RESUME, 0 },
     { 0x00,    "STOP",        A_STOP,   0 }, { 0x81, "RETURN", A_STOP, 0 }, { 0x151, "EXIT", A_STOP, 0 },
     { 0x57,    "HOME",        A_STOP,   0 }, { 0x144, "HOME2", A_STOP, 0 },
@@ -111,6 +127,11 @@ static int am_pid = -1, mem_fd = -1;
 struct ev { int fd, tid; void* base; };
 static struct ev E[MAXEV]; static int NE;
 static long pgsz;
+
+/* ptrace blocking state */
+static int tr_on, o_block = 1; static pid_t guard_pid = -1;
+static unsigned BLK[8] = { 0x0a }; static int NBLK = 1;
+static int pend; static unsigned pend_key, pend_type, pend_blk;
 
 static int seek_pending; static long seek_delta, seek_due_ms; static int seek_fired;
 static int paused_guess;
@@ -260,7 +281,7 @@ static int ev_scan(void){          /* attach to every apl_mgr thread not yet cov
     DIR* d = opendir(p); if(!d) return -1;
     struct dirent* e;
     while((e = readdir(d))){ if(e->d_name[0] < '1' || e->d_name[0] > '9') continue;
-        int tid = atoi(e->d_name); if(!ev_has(tid)) ev_add(tid); }
+        int tid = atoi(e->d_name); if(tr_on && tid == am_pid) continue; if(!ev_has(tid)) ev_add(tid); }
     closedir(d); return NE;
 }
 static void ev_drain(int i){
@@ -282,12 +303,101 @@ static void ev_drain(int i){
     __sync_synchronize(); mp->data_tail = tail;
 }
 
-static void usage(void){ w("usage: ub820keys [--learn] [--log FILE] [--seek S] [--bigseek S] [--debounce MS] [--no-ppid-watch]\n"); }
+/* ---------------------------------------------------------------- ptrace breakpoint on AM's main thread */
+static int hbp(long num, uint32_t v){ return ptrace(HBP_SET, am_pid, (void*)num, &v); }
+static int is_blocked(unsigned k){ for(int i = 0; i < NBLK; i++) if(BLK[i] == k) return 1; return 0; }
+static void slots_clear(void){ hbp(2, 0); hbp(4, 0); hbp(1, 0); hbp(3, 0); }
+/* at 0x34e54: read the key, hide a blocked one from AM. Called with AM stopped. */
+static void bp_key(unsigned long* r){
+    unsigned key = 0xffffffffu, type = (unsigned)r[1];
+    if(pread(mem_fd, &key, 4, (off_t)r[0] + OFF_KEY) != 4) return;
+    int b = is_blocked(key);
+    if(b){ unsigned v = BLOCK_TO; if(pwrite(mem_fd, &v, 4, (off_t)r[0] + OFF_KEY) != 4) b = 0; }
+    pend = 1; pend_key = key; pend_type = type; pend_blk = b;
+}
+static void tr_event(int st){
+    if(WIFEXITED(st) || WIFSIGNALED(st)){ tr_on = 0; wts(); w("apl_mgr exited\n"); g_stop = 1; return; }
+    if(!WIFSTOPPED(st)) return;
+    int sig = WSTOPSIG(st);
+    if(st >> 16){ ptrace(PTRACE_CONT, am_pid, 0, 0); return; }           /* PTRACE_EVENT_STOP (interrupt/group stop) */
+    if(sig == SIGTRAP){
+        unsigned long r[18]; memset(r, 0, sizeof r);
+        if(ptrace(PTRACE_GETREGS, am_pid, 0, r) == 0){
+            if(r[15] == AM_BP_ADDR){ bp_key(r); hbp(2, BP_ON & ~1u); hbp(4, BP_ON); ptrace(PTRACE_CONT, am_pid, 0, 0); return; }
+            if(r[15] == AM_BP_ADDR + 2){ hbp(4, BP_ON & ~1u); hbp(2, BP_ON);
+                uint32_t c = 0; ptrace(HBP_GET, am_pid, (void*)2, &c);
+                (void)c;   /* this kernel reads back 0x64 (no enable bit) although the breakpoint fires: not checked */
+                ptrace(PTRACE_CONT, am_pid, 0, 0); return; }
+        }
+    }
+    ptrace(PTRACE_CONT, am_pid, 0, (void*)(long)sig);                    /* AM's own signal: deliver it */
+}
+static void tr_detach(void){
+    if(!tr_on) return;
+    tr_on = 0;
+    ptrace(PTRACE_INTERRUPT, am_pid, 0, 0);
+    int st = 0, sig = 0;
+    for(int i = 0; i < 100; i++){
+        int r = waitpid(am_pid, &st, __WALL);
+        if(r < 0){ if(errno == EINTR) continue; break; }
+        if(WIFEXITED(st) || WIFSIGNALED(st)) return;
+        if(WIFSTOPPED(st)){
+            if(!(st >> 16) && WSTOPSIG(st) == SIGTRAP){                  /* a key at the breakpoint: still hide it */
+                unsigned long rg[18]; if(ptrace(PTRACE_GETREGS, am_pid, 0, rg) == 0 && rg[15] == AM_BP_ADDR) bp_key(rg);
+            } else if(!(st >> 16)) sig = WSTOPSIG(st);
+            break;
+        }
+    }
+    slots_clear();
+    ptrace(PTRACE_DETACH, am_pid, 0, (void*)(long)sig);
+}
+static void on_crash(int s){ tr_detach(); if(guard_pid > 0) kill(guard_pid, SIGKILL); signal(s, SIG_DFL); raise(s); }
+static void on_usr1(int s){ (void)s; }
+static void on_chld(int s){ (void)s; }
+/* guardian: if we die without detaching (SIGKILL), clear the left-over breakpoint before AM hits it */
+static void guard_start(void){
+    pid_t parent = getpid(); pid_t g = fork();
+    if(g != 0){ guard_pid = g; return; }
+    signal(SIGTERM, SIG_DFL); signal(SIGINT, SIG_DFL); signal(SIGHUP, SIG_DFL);
+    struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = on_usr1; sigaction(SIGUSR1, &sa, 0);
+    sigset_t m, o; sigemptyset(&m); sigaddset(&m, SIGUSR1); sigprocmask(SIG_BLOCK, &m, &o);
+    prctl(PR_SET_PDEATHSIG, SIGUSR1);
+    sigdelset(&o, SIGUSR1);
+    while(getppid() == parent) sigsuspend(&o);
+    int ok = 0;
+    for(int i = 0; i < 400 && !ok; i++){ if(ptrace(PTRACE_SEIZE, am_pid, 0, 0) == 0) ok = 1; else usleep(5000); }
+    if(!ok){ wts(); w("guardian: cannot attach to clear breakpoint: "); w(strerror(errno)); w("\n"); _exit(1); }
+    ptrace(PTRACE_INTERRUPT, am_pid, 0, 0);
+    int st = 0, sig = 0; while(waitpid(am_pid, &st, __WALL) < 0 && errno == EINTR) ;
+    if(WIFSTOPPED(st) && !(st >> 16) && WSTOPSIG(st) != SIGTRAP) sig = WSTOPSIG(st);
+    uint32_t a0 = 0, c0 = 0; ptrace(HBP_GET, am_pid, (void*)1, &a0); ptrace(HBP_GET, am_pid, (void*)2, &c0);
+    slots_clear(); ptrace(PTRACE_DETACH, am_pid, 0, (void*)(long)sig);
+    wts(); w("guardian: parent gone, breakpoint cleared (was "); wx(a0); w("/"); wx(c0); w(")\n");
+    _exit(0);
+}
+static int tr_attach(void){
+    if(ptrace(PTRACE_SEIZE, am_pid, 0, 0) != 0){ wts(); w("ptrace seize failed: "); w(strerror(errno)); w(" (keys not blocked)\n"); return -1; }
+    tr_on = 1;
+    ptrace(PTRACE_INTERRUPT, am_pid, 0, 0);
+    int st = 0, sig = 0;
+    for(;;){ int r = waitpid(am_pid, &st, __WALL); if(r < 0 && errno == EINTR) continue; if(r < 0){ tr_on = 0; return -1; } break; }
+    if(WIFSTOPPED(st) && !(st >> 16)) sig = WSTOPSIG(st);
+    if(hbp(1, AM_BP_ADDR) || hbp(3, AM_BP_ADDR + 2) || hbp(4, BP_ON & ~1u) || hbp(2, BP_ON)){
+        wts(); w("setting ptrace breakpoint failed: "); w(strerror(errno)); w("\n");
+        slots_clear(); ptrace(PTRACE_DETACH, am_pid, 0, (void*)(long)sig); tr_on = 0; return -1; }
+    ptrace(PTRACE_CONT, am_pid, 0, (void*)(long)sig);
+    return 0;
+}
+
+static void usage(void){ w("usage: ub820keys [--learn] [--log FILE] [--seek S] [--bigseek S] [--debounce MS] [--no-ppid-watch] [--no-block] [--block 0xa,..]\n"); }
 
 int main(int argc, char** argv){
     for(int i = 1; i < argc; i++){
         if(!strcmp(argv[i], "--learn")) o_learn = 1;
         else if(!strcmp(argv[i], "--no-ppid-watch")) o_ppid_watch = 0;
+        else if(!strcmp(argv[i], "--no-block")) o_block = 0;
+        else if(!strcmp(argv[i], "--block") && i + 1 < argc){ char* q = argv[++i]; NBLK = 0;
+            while(*q && NBLK < 8){ BLK[NBLK++] = strtoul(q, &q, 0); if(*q == ',') q++; else break; } }
         else if(!strcmp(argv[i], "--seek") && i + 1 < argc) o_seek = atoi(argv[++i]);
         else if(!strcmp(argv[i], "--bigseek") && i + 1 < argc) o_bigseek = atoi(argv[++i]);
         else if(!strcmp(argv[i], "--debounce") && i + 1 < argc) o_debounce = atoi(argv[++i]);
@@ -301,25 +411,34 @@ int main(int argc, char** argv){
     if(lk < 0 || flock(lk, LOCK_EX | LOCK_NB) != 0){ wts(); w("already running\n"); return 2; }
     struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = on_sig;
     sigaction(SIGTERM, &sa, 0); sigaction(SIGINT, &sa, 0); sigaction(SIGHUP, &sa, 0);
-    signal(SIGPIPE, SIG_IGN); signal(SIGCHLD, SIG_IGN);                   /* seek children: no zombies */
+    signal(SIGPIPE, SIG_IGN);
+    sa.sa_handler = on_chld; sa.sa_flags = SA_NOCLDWAIT; sigaction(SIGCHLD, &sa, 0);   /* children: no zombies; wakes ppoll */
+    sa.sa_flags = 0; sa.sa_handler = on_crash;
+    sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGILL, &sa, 0); sigaction(SIGFPE, &sa, 0); sigaction(SIGABRT, &sa, 0);
+    sigset_t chld, omask; sigemptyset(&chld); sigaddset(&chld, SIGCHLD); sigprocmask(SIG_BLOCK, &chld, &omask);
     pid_t ppid = getppid();
 
     am_pid = find_pid("apl_mgr");
     if(am_pid < 0){ wts(); w("apl_mgr not running\n"); return 3; }
     { char p[48] = "/proc/"; char t[16]; int i = 15; t[i] = 0; int v = am_pid; do t[--i] = '0' + v % 10; while(v /= 10);
-      strcat(p, t + i); strcat(p, "/mem"); mem_fd = open(p, O_RDONLY | O_CLOEXEC); }
+      strcat(p, t + i); strcat(p, "/mem"); mem_fd = open(p, O_RDWR | O_CLOEXEC); }
     unsigned char chk[8];
     if(mem_fd < 0 || pread(mem_fd, chk, 8, AM_CHK_ADDR) != 8 || memcmp(chk, AM_CHK, 8)){
         wts(); w("apl_mgr code at 0x34e50 not as expected (other firmware?): refusing\n"); return 3; }
-    if(ev_scan() <= 0){ wts(); w("could not attach any breakpoint\n"); return 3; }
-    wts(); w(o_learn ? "LEARN mode, " : ""); w("watching apl_mgr pid "); wd(am_pid); w(" ("); wd(NE); w(" threads), bp "); wx(AM_BP_ADDR);
+    if(o_block && !o_learn && NBLK > 0){ guard_start(); if(tr_attach() != 0 && guard_pid > 0){ kill(guard_pid, SIGKILL); guard_pid = -1; } }
+    if(ev_scan() <= 0 && !tr_on){ wts(); w("could not attach any breakpoint\n"); return 3; }
+    wts(); w(o_learn ? "LEARN mode, " : ""); w("watching apl_mgr pid "); wd(am_pid); w(" ("); wd(NE); w(" perf threads"); w(tr_on ? " + main thread traced, blocking" : ""); w("), bp "); wx(AM_BP_ADDR);
+    if(tr_on){ for(int i = 0; i < NBLK; i++){ w(" "); wx(BLK[i]); } }
     w(", seek "); wd(o_seek); w("/"); wd(o_bigseek); w(" s\n");
 
     long next_scan = now_ms() + 2000;
     while(!g_stop){
         struct pollfd P[MAXEV]; for(int i = 0; i < NE; i++){ P[i].fd = E[i].fd; P[i].events = POLLIN; P[i].revents = 0; }
-        int r = poll(P, NE, 200);
+        struct timespec to = { 0, 200 * 1000000L };
+        int r = ppoll(P, NE, &to, &omask);
         if(r < 0 && errno != EINTR) break;
+        if(tr_on){ int st; while(tr_on && waitpid(am_pid, &st, __WALL | WNOHANG) > 0) tr_event(st); }
+        if(pend){ pend = 0; if(pend_blk && pend_type == 1){ wts(); w("key "); wx(pend_key); w(" hidden from apl_mgr\n"); } on_key(pend_key, pend_type); }
         for(int i = NE - 1; i >= 0 && r > 0; i--){
             if(P[i].revents & POLLIN) ev_drain(i);
             if(P[i].revents & (POLLHUP | POLLERR | POLLNVAL)) ev_del(i);   /* thread exited */
@@ -333,6 +452,9 @@ int main(int argc, char** argv){
             ev_scan();
         }
     }
+    tr_detach();
+    if(guard_pid > 0){ kill(guard_pid, SIGKILL); guard_pid = -1; }
+    if(pend){ pend = 0; on_key(pend_key, pend_type); }
     if(seek_pending && !g_stop) fire_seek();
     while(NE) ev_del(NE - 1);
     if(mem_fd >= 0) close(mem_fd);

@@ -162,6 +162,9 @@ esac
 if [ -n "$SUBFILE" ] && [ "$MODE" = --4k ] && [ "${UB820_SUBS_4K:-1}" = 0 ]; then   # 4K route now default for all; overlay draws there (2026-11-28)
   echo "ub820run: subtitles are not supported in 4K mode yet (plane 7 untested there; UB820_SUBS_4K=1 to try)" >&2; SUBFILE=""; SUBX=""; fi
 if [ -n "$SUBFILE" ] && [ ! -x $BIN/subovl ]; then echo "ub820run: $BIN/subovl missing: no subtitles" >&2; SUBFILE=""; SUBX=""; fi
+# On-screen "Paused" label (subovl --osd). Without subtitles, run subovl on an empty file just for the label. UB820_OSD=0 = off.
+SUBOSD=""; if [ "${UB820_OSD:-1}" != 0 ] && [ -x $BIN/subovl ]; then SUBOSD=--osd
+  [ -z "$SUBFILE" ] && { : > /tmp/ub820run.empty.srt; SUBFILE=/tmp/ub820run.empty.srt; }; fi
 echo "ub820run: video=$VC ${W}x${H} -> $CODEC ($( [ "${VOPT#-c:v copy}" != "$VOPT" ] && echo copy || echo transcode)), audio[$AT]=${AC:-none} -> ${ACODEC:-none}, $MODE" >&2
 # Pin the streaming ffmpeg to CPU 2 when video is copied (software video transcodes need all cores): with ffmpeg free to run on the cores
 # vcavsrv's decoder threads use, live audio transcoding made the video stall ~0.3 s every ~5 s (2026-11-28; nice and
@@ -173,7 +176,8 @@ CMD="$FFX -hide_banner -loglevel error -nostdin $SSO $RAWIN $DECOPT -i \"$F\" -m
 if [ -n "${UB820_DRY:-}" ]; then echo "$CMD | $PL --codec $CODEC $MODE $APL -"
   [ -n "$SUBX" ] && echo "$SUBX &"; [ -n "$SUBFILE" ] && echo "$BIN/subovl \"$SUBFILE\" ${UB820_SUBOPT:-} &"; exit 0; fi
 start_subs(){ [ -n "$SUBFILE" ] || return 0
-  $BIN/subovl "$SUBFILE" ${UB820_SUBOPT:-} >> /tmp/subovl.log 2>&1 < /dev/null & SUBPID=$!; }
+  SR=""; [ -x $BIN/runlow ] && SR="$BIN/runlow -c 0x4"      # keep it off the decoder's CPUs (see the ffmpeg pinning)
+  $SR $BIN/subovl "$SUBFILE" $SUBOSD ${UB820_SUBOPT:-} >> /tmp/subovl.log 2>&1 < /dev/null & SUBPID=$!; }
 stop_subs(){ [ -n "$SUBPID" ] || return 0; kill "$SUBPID" 2>/dev/null; wait "$SUBPID" 2>/dev/null; SUBPID=""; }
 stop_extract(){ [ -n "$EXPID" ] || return 0
   if kill -0 "$EXPID" 2>/dev/null; then kill "$EXPID" 2>/dev/null; wait "$EXPID" 2>/dev/null   # incomplete: no cache key
@@ -209,6 +213,14 @@ other_runs(){ for p in $($BB pgrep -f ub820run.sh); do [ "$p" = $$ ] && continue
   [ "$($BB awk '/^PPid:/{print $2}' /proc/$p/status 2>/dev/null)" = $$ ] || echo "$p"; done; }
 if [ "${UB820_RECOVER:-1}" != 0 ] && ! $BB pidof ub820play >/dev/null; then
   NH=$(native_holders | $BB tr '\n' ' ')
+  # Netflix (apl_netflix, thread GIBBON_MAIN) can sit in the background holding rtsc ch0 (seen after a BD session,
+  # 2026-11-28). Stop it the way a phone would: DIAL DELETE on the player's own DIAL server, then wait for it to exit.
+  if [ -n "$NH" ] && $BB pidof apl_netflix >/dev/null; then
+    echo "ub820run: recovery: Netflix (background) holds the decoder: stopping it via DIAL" >&2
+    printf 'DELETE /dial_srv/apps/Netflix/run HTTP/1.0\r\nHost: 127.0.0.1:60030\r\n\r\n' | $BB nc 127.0.0.1 60030 2>/dev/null | $BB head -1 >&2
+    i=0; while [ $i -lt 20 ] && $BB pidof apl_netflix >/dev/null; do $BB sleep 0.5; i=$((i+1)); done
+    NH=$(native_holders | $BB tr '\n' ' ')
+  fi
   if [ -n "$NH" ]; then
     echo "ub820run: recovery: Panasonic media player holds the decoder (pids $NH): sending HOME to close it" >&2
     if [ -x $BIN/keyinj ]; then $BIN/keyinj 0x57 >&2; else echo "ub820run: recovery: $BIN/keyinj missing" >&2; fi

@@ -84,7 +84,9 @@ static struct {
     const char* srt; const char* status; const char* base; const char* font; int font_index;
     int size, margin, width_pct, outline, shadow, kern; double offset; uint32_t color;
     double render_at; const char* out; const char* text;    /* HOST test */
+    int osd;                                                 /* --osd: "Paused" in the top slot while paused */
 } O;
+static int g_osd_paused;
 
 /* ---------------------------------------------------------------------------------------------------- */
 /* file helpers                                                                                         */
@@ -607,6 +609,7 @@ static char* active_text(double t, int top, uint32_t* key){
 static void update_slots(double t){
     for(int sl = 0; sl < 2; sl++){
         uint32_t key = 0; char* txt = t >= 0 ? active_text(t, sl, &key) : 0;
+        if(sl == 1 && g_osd_paused){ free(txt); txt = strdup("Paused"); key = 0x5a5a0001u; }
         slot* s = &g_slot[sl];
         if(key == s->key){ free(txt); continue; }
         if(txt){
@@ -623,7 +626,7 @@ static void update_slots(double t){
 static void usage(void){
     lw("usage: subovl <file.srt|.vtt> [--size PX] [--margin PX] [--status PATH] [--base-file PATH] [--offset SEC]\n"
        "              [--font PATH] [--font-index N] [--width PCT] [--outline PX] [--shadow PX] [--color 0xRRGGBB]\n"
-       "              [--no-kern] [--verbose]\n"
+       "              [--no-kern] [--osd] [--verbose]\n"
 #ifdef HOST
        "  HOST: --render-at SEC --out FILE.raw [--text \"a\\nb\"]   (SUBOVL_FAKEFB=file, SUBOVL_FAKE_FLIP=N)\n"
 #endif
@@ -650,6 +653,7 @@ int main(int argc, char** argv){
         else if(ARG("--out")) O.out = v;
         else if(ARG("--text")) O.text = v;
         else if(!strcmp(a, "--no-kern")) O.kern = 0;
+        else if(!strcmp(a, "--osd")) O.osd = 1;
         else if(!strcmp(a, "--verbose") || !strcmp(a, "-v")) g_verbose = 1;
         else if(!strcmp(a, "-h") || !strcmp(a, "--help")){ usage(); return 0; }
         else if(a[0] == '-' && a[1]){ lg("unknown or incomplete option %s", a); usage(); return 1; }
@@ -721,6 +725,7 @@ int main(int argc, char** argv){
             playing = !strcmp(st.state, "playing") || !strcmp(st.state, "draining");
             paused = !strcmp(st.state, "playing-paused") || !strcmp(st.state, "draining-paused");
             show = (playing || paused) && st.has_pos;
+            g_osd_paused = O.osd && paused;
             if(show && (st.mtime != last_mtime) && (st.pos != last_pos || strcmp(st.state, last_state))){
                 double age = realnow() - st.mtime; if(age < 0) age = 0; if(age > 0.5) age = 0.5;
                 anchor_pos = st.pos; anchor_t = now - (playing ? age : 0);
