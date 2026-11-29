@@ -61,6 +61,34 @@ Example tooling (no keys/binaries): **[`examples/native/`](examples/native/)**.
 4. Flash, boot, navigate every menu/app/disc. Pull `/tmp/jshook.log`, then
    `decrypt-rui.sh <enc.js> <keyhex>` (IV = 32 zero hex) to recover each module.
 
+## History / changes
+Oldest first. Details are in the linked docs and the git log.
+- **2026-11-23:** first release. Custom firmware recipe (region-free + telnet root shell), the RUI encryption
+  analysis, and the `libjshook` key-capture method.
+- **2026-11-25:** recoverable platform and live-edit loop (HARDENING), the view-based UI architecture, static per-file
+  key derivation (CRYPTO), and a working on-screen admin panel.
+- **2026-11-26:** custom Network Services launcher page. Native access: own armhf code on the player, calls into
+  the closed AV libraries, OSD plane read/write. Plan for a native video player.
+- **2026-11-27:** a working on-screen overlay and clock, and VcAv API notes.
+- **2026-11-28:** the native media player. Hardware 4K HDR decode via vcavsrv raw TS, with on-device ffmpeg, a web
+  remote, subtitles and a home-screen restore. The "300 transfers" wall was unread server events. Stutter causes
+  fixed. Remote keys via hardware breakpoints in apl_mgr (PLAY hidden with ptrace). **Lossless HDMI bitstream**
+  (TrueHD/Atmos, DTS-HD MA). NAS (SMB2/3 FUSE), OSD info panel, AAC → DD 5.1.
+- **2026-11-29** ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
+  - In-session restart for seeks and audio switches: no new session and no HDMI change; the picture is back in ~3.7 s.
+  - Matroska `setts` PTS fix: ffmpeg 7.1 overwrote PTS with DTS, which gave 18 fps.
+  - `-noaccurate_seek` A/V alignment; HE-AAC → AC-3.
+  - Warm-up start hidden behind an opaque OSD loading screen, with a fast plane-7 re-check and a video mute.
+  - 24p output at 24 pictures/s (libavd out-mode shim). Lossless bitstream kept across seeks.
+  - Bitmap subtitles (PGS/DVD). The subtitle key is on POP-UP MENU (0x150), because the remote has no SUBTITLE key.
+  - Front panel shows PLAY + a running timecode.
+  - Resume store: at most 4 entries; a play under 60 s keeps the old entry, past 95 % drops it.
+  - Boot auto-load from a `/work` bundle (MANIFEST md5, idempotent loader, one user-tweaks line).
+  - Home-screen "Media" tile in place of Home Network, via a `require()` wrap of `pm_ex.getItemInfo`.
+  - Lesson: `/conf` is a 1.5 MB jffs2 shared with the firmware and refuses writes at ~240 KB "free". Never keep
+    backups there.
+  - Pulldown (telecined 29.97 rip) detection + decimate path, off by default.
+
 ## Credits / upstream
 - `WeebDataHoarder/pana-fw` — firmware decrypt/repack + region-free preset (the foundation).
 - This repo adds: the telnet shell recipe, the RUI-encryption analysis, and the key-capture method.
@@ -72,3 +100,4 @@ Panasonic's property.
 - [docs/NETWORK-SERVICES.md](docs/NETWORK-SERVICES.md) — custom Network Services page + app launch + toggle.
 
 - [docs/NATIVE-PLAYER.md](docs/NATIVE-PLAYER.md) — **a working native media player**: hardware 4K HDR decode via vcavsrv raw-TS, on-device static ffmpeg, audio/subtitles, web + on-screen remote (sources in `examples/player/`)
+- [docs/NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md) — 2026-11-29 player work: in-session seek/audio switch, warm-up start, PTS fix, 24p, front panel, resume, boot auto-load, home tile, `/conf` lesson

@@ -3,10 +3,12 @@
 # Usage: ub820run.subs.sh <file> [audio_track_index|none] [start_seconds] [subtitle_track|none|auto|/path/file.srt]
 #   arg 4 (default none = same behaviour as ub820run.sh):
 #     N       subtitle stream N of the file (ffmpeg 0:s:N, counting ALL subtitle streams; list in /tmp/ub820run.subtracks)
-#             text codecs (subrip/srt/ass/ssa/mov_text/webvtt/text) are extracted to /tmp/ub820.srt in the background
-#             with the static ffmpeg (cached per file+track); bitmap codecs (PGS, DVD, DVB) are not supported yet.
-#     auto    a sidecar <file>.srt / .vtt next to the media if present, else the first text subtitle stream
-#     PATH    an external .srt / .vtt file
+#             text (subrip/ass/ssa/mov_text/webvtt) and bitmap (Blu-ray PGS, DVD) tracks; extracted from the current
+#             position by subdump (ub820sub.sh; cached per film), switched live by the SUBTITLE key / web remote.
+#     xK      sidecar subtitle file K (listed in /tmp/ub820run.subtracks: .srt/.vtt/.ass/.ssa next to the media)
+#     auto    a sidecar <file>.srt / .vtt next to the media if present, else the first English text stream, else the
+#             first text stream (bitmap tracks only on request)
+#     PATH    an external .srt / .vtt / .ass file
 #   Subtitles are drawn on the 4K route too (default since 2026-11-28; UB820_SUBS_4K=0 turns them off there).
 #   UB820_SUBOPT = extra subovl options, e.g. "--size 60 --offset -0.4". subovl logs to /tmp/subovl.log.
 #   Probes with the static ffmpeg, then pipes a 188-byte MPEG-TS into ub820play:
@@ -19,6 +21,59 @@
 BB=/bin/busybox; BIN=${UB820_BIN:-/tmp}; FF=$BIN/ffmpeg; PL=$BIN/ub820play
 FFX=$FF; [ -n "${UB820_NICE:-}" ] && FFX="$BB nice -n $UB820_NICE $FF"   # the streaming ffmpeg(s)
 export LD_LIBRARY_PATH=/usr_root/lib:/lib:/usr/lib:/usr/X11R6/lib:/usr/dtvrec/lib:/usr/local/lib
+# ---- seek-polish BEGIN (2026-11-29; findings/seek-polish.md): "ub820run.sh --seek POS" = in-session seek helper.
+# The running launcher writes /tmp/ub820run.seekcmd (line 1 the film, line 2 its ffmpeg command with @SS@ for the
+# position, line 3 its pid). The helper starts that ffmpeg at POS into a FIFO and tells ub820play "reopen FIFO GEN":
+# same vcavsrv session, same HDMI mode, no home restore, no new probe. Exit 0 = handed over (if ub820play then fails
+# it exits rc 14 and the launcher restarts at POS itself); 1 = not possible (caller does the classic stop + restart).
+# "ub820run.sh --aswitch PID CODEC" (ub820keys AUDIO key, media.cgi ?sw=): an audio track switch. Default: an in-session
+# seek to the current position on the new track (a fresh decoder start at a keyframe). The old way, AUDIO STOP/PLAY
+# on the running stream, halted the 4K HEVC decode ~10 s later on 2001 (both directions, 2026-11-29; ub820play now
+# falls back to the previous track if that happens). Line 4 of the seek file: aswitch=reopen|avd (UB820_ASWITCH).
+# ctl FIFO write that cannot hang: a FIFO left behind by a killed player has no reader, and a plain "echo > ctl"
+# then blocks for good (seen 2026-11-29 after a watchdog kill)
+ctlw(){ ( echo "$1" > /tmp/ub820play.ctl ) & _w=$!; _i=0
+  while kill -0 $_w 2>/dev/null && [ $_i -lt 20 ]; do $BB usleep 100000; _i=$((_i+1)); done
+  kill -0 $_w 2>/dev/null && { kill $_w 2>/dev/null; return 1; }; return 0; }
+if [ "$1" = --aswitch ]; then
+  SC=/tmp/ub820run.seekcmd
+  if [ -s $SC ] && $BB grep -q '^aswitch=reopen' $SC && $BB grep -q 'state=playing' /tmp/ub820play.status 2>/dev/null &&
+     ! $BB grep -q 'state=playing-paused' /tmp/ub820play.status; then
+    _b=$($BB cat /tmp/ub820run.base 2>/dev/null); _p=$($BB sed -n 's/.* pos=\([0-9.]*\).*/\1/p' /tmp/ub820play.status)
+    POS=$($BB awk -v b="${_b:-0}" -v p="${_p:-0}" 'BEGIN{printf "%.1f", b+p}'); ASW="$2 $3"; set -- --seek "$POS" "$2" "$3"
+  else [ -p /tmp/ub820play.ctl ] || exit 1; ctlw "audio $2 $3"; exit 0; fi
+fi
+if [ "$1" = --seek ]; then
+  sfail(){ [ -n "${ASW:-}" ] && [ -p /tmp/ub820play.ctl ] && { ctlw "audio $ASW"; exit 0; }; exit 1; }   # aswitch: old way
+  POS=$2; SC=/tmp/ub820run.seekcmd; SA=""; [ -n "$3" ] && [ -n "$4" ] && SA=" $3 $4"   # optional: new audio PID + codec
+  # "base" = the current start position (ub820play's warm-up start restarts there)
+  [ "$POS" = base ] && { POS=$($BB cat /tmp/ub820run.base 2>/dev/null); POS=${POS:-0}; }
+  [ -s $SC ] && [ -p /tmp/ub820play.ctl ] && $BB pidof ub820play >/dev/null || sfail
+  SF=$($BB sed -n 1p $SC); ST=$($BB sed -n 2p $SC); SO=$($BB sed -n 3p $SC)
+  [ -n "$ST" ] && [ -d "/proc/$SO" ] && $BB grep -q 'state=playing\|state=draining' /tmp/ub820play.status || sfail
+  exec 8>/tmp/ub820run.seek.lock; $BB flock 8              # one seek at a time
+  G=$(( $($BB cat /tmp/ub820run.seekgen 2>/dev/null || echo 0) + 1 )); echo $G > /tmp/ub820run.seekgen
+  FI=/tmp/ub820play.in.$G; $BB rm -f $FI; $BB mkfifo $FI || sfail
+  OP=$($BB cat /tmp/ub820run.seekpid 2>/dev/null)
+  F=$SF; CMD=$(printf '%s' "$ST" | $BB sed "s/@SS@/$POS/g")
+  ( eval "exec $CMD" > $FI 2>> /tmp/ub820run.seek.log < /dev/null 8>&- ) & NP=$!   # 8>&-: the lock stays ours
+  echo $NP > /tmp/ub820run.seekpid
+  OB=$($BB cat /tmp/ub820run.base 2>/dev/null)
+  echo "$POS" > /tmp/ub820run.base.k && $BB mv -f /tmp/ub820run.base.k /tmp/ub820run.base
+  ctlw "reopen $FI $G$SA" || { kill $NP 2>/dev/null; echo "${OB:-0}" > /tmp/ub820run.base; $BB rm -f $FI; sfail; }
+  echo "ub820run --seek: #$G to ${POS}s${SA:+ audio$SA} (ffmpeg $NP)" >> /tmp/ub820run.seek.log
+  # wait for the player's answer (status seek=G:ok|failed|refused); the old helper ffmpeg ends with EPIPE by itself
+  i=0; R=""; while [ $i -lt 120 ]; do R=$($BB sed -n "s/.* seek=$G:\([a-z]*\).*/\1/p" /tmp/ub820play.status 2>/dev/null)
+    case "$R" in ok|failed|refused) break;; esac; $BB usleep 100000; i=$((i+1)); done
+  echo "ub820run --seek: #$G $R after $((i/10)).$((i%10)) s" >> /tmp/ub820run.seek.log
+  [ -n "$OP" ] && [ "$OP" != "$NP" ] && kill "$OP" 2>/dev/null
+  $BB rm -f $FI                                            # the open fds keep the FIFO alive; the name is not needed
+  if [ "$R" = refused ]; then kill $NP 2>/dev/null; echo "${OB:-0}" > /tmp/ub820run.base; sfail; fi
+  # subtitles: re-extract from the new position (keeps the choice, no OSD message)
+  [ -r $BIN/ub820sub.sh ] && $BB sh $BIN/ub820sub.sh seek "$POS" 2>> /tmp/subovl.log 8>&-
+  exit 0
+fi
+# ---- seek-polish END ----
 F="$1"; AT="${2:-0}"; SS="${3:-}"; ST="${4:-none}"; STARG="$ST"
 [ -r "$F" ] || { echo "usage: $0 <file> [audio_track|none] [start_s] [sub_track|none|auto|file.srt]" >&2; exit 1; }
 INFO=$($FF -hide_banner -i "$F" 2>&1)
@@ -52,6 +107,83 @@ case "$VC" in
         if [ "${UB820_SWOLD:-0}" = 1 ]; then VOPT="-c:v mpeg2video -q:v 3 -g 15 $R $SC"
         else VOPT="-c:v mpeg2video -q:v 5 -g 1 -bf 0 -dct fastint -slices 8 $R $SC"; fi;;
 esac
+# --- DivX agent block: MPEG-4 Part 2 (DivX 4/5/6, Xvid; NOT msmpeg4v3 = DivX 3) in hardware (2026-11-29,
+# findings/divx-hw-and-encode.md 1.10). AVD video codec 5 through vcavsrv.m4 (vcav 0x25 -> AVD 5 + codec info on the
+# play-only start). Copy, with: genpts (AVI has DTS only), unpack DivX packed B-frames, VOL headers in band at every
+# keyframe (global-header MKV/MP4, and -ss). The MPEG-2 transcode set up above stays as the fallback ($M4SWVOPT) for
+# a hardware start that fails (rc 8/9/11 before the first picture). UB820_M4HW=0 = always transcode.
+M4HW=0; M4IN=""
+if [ "$VC" = mpeg4 ] && [ "${UB820_M4HW:-1}" != 0 ] && [ -x $BIN/vcavsrv.m4 ]; then
+  # MPEG-4 written by ffmpeg's own encoder (user data "Lavc"/"FFmpeg") WITH B-frames decodes with slice errors and
+  # stalls on this decoder (2026-11-29: ~1 error/s); Xvid/DivX B-frames, Lavc without B-frames, qpel and GMC are clean.
+  # Those stay on the transcode. Probe: the VOL's low_delay flag (0 = B-frames allowed; ffmpeg -debug pict on the
+  # first frame) + the encoder user data next to the VOL. UB820_M4HW=2 = hardware anyway.
+  M4HX=$($FF -nostdin -loglevel error -i "$F" -map 0:v:0 -c copy -bsf:v dump_extra -frames:v 1 -f rawvideo - 2>/dev/null |
+    $BB head -c 4096 | $BB hexdump -v -e '1/1 "%02x"')
+  M4LD=$($FF -nostdin -debug pict -i "$F" -map 0:v:0 -an -sn -frames:v 1 -f null - 2>&1 | $BB grep -o 'low_delay:[01]' | $BB head -1)
+  if [ "${UB820_M4HW:-1}" != 2 ] && [ "$M4LD" = low_delay:0 ] && echo "$M4HX" | $BB grep -qE '000001b2(4c617663|46466d706567)'; then
+    echo "ub820run: MPEG-4 from ffmpeg's encoder with B-frames: software transcode (hardware shows decode errors on these)" >&2
+  else
+    M4HW=1; M4SWVOPT=$VOPT; CODEC=mpeg4; M4IN="-fflags +genpts"
+    VOPT="-c:v copy"      # the MPEG-4 bitstream filters are added after the matroska DTS rebuild below
+  fi; M4HX=""
+fi
+# --- end DivX agent block ---
+# ---- pulldown BEGIN (pulldown agent 2026-11-29; findings/divx-hw-and-encode.md section 1.15) ----
+# Some 29.97 fps rips are 23.976 film with every 5th picture a near-duplicate (e.g. some XviD film rips and an old DivX TV series):
+# at 59.94 Hz that is a 2-2-2-4 vsync cadence (judder, "lower fps than it should be"). The duplicates are fully coded
+# B- AND P-VOPs (no N-VOPs), so they cannot be dropped in the compressed domain. Fix: software decode -> fps (keeps
+# the frame grid if a frame is missing) -> decimate (drops the most similar picture of every 5) -> 23.976 MPEG-2,
+# which then goes out like any 23.976 film (24p/out-mode block and NTSC clock below).
+# Detection: decimate's per-cycle block metric on three 4 s windows (30/50/70 % of the film, run in parallel): a window
+# counts when >= 60 % of its cycles have one picture < 0.6x the next-lowest AND >= 85 % of those sit at one position.
+# Pulldown = 2 of 3 windows. Cached per file in /tmp/ub820run.pdcache (seeks/renewals do not probe again).
+# UB820_PULLDOWN: 0 = off, 1 = detect, 2 = force (any 29.97/30 software-path file <= UB820_PDMAXW wide, default 1024).
+# Default: 1 if /tmp/ub820.pulldown exists, else 0 (off until checked on the TV). Needs an ffmpeg with decimate + fps.
+PDM=${UB820_PULLDOWN:-$([ -f /tmp/ub820.pulldown ] && echo 1 || echo 0)}; PDO=""
+case "$FPS" in 29.97) PDI=30000/1001; PDO=24000/1001; PDF=23.976;; 30) PDI=30; PDO=24; PDF=24;; *) PDM=0;; esac
+case "$VC" in mpeg1video|mpeg2video|h264|hevc|vc1) PDM=0;; esac          # copied codecs: no software path to decimate in
+[ "${W:-99999}" -gt "${UB820_PDMAXW:-1024}" ] && PDM=0                     # the transcode has to stay well above real time
+if [ "$PDM" != 0 ] && ! $FF -hide_banner -h filter=decimate 2>/dev/null | $BB grep -q '^Filter decimate'; then
+  echo "ub820run: pulldown: this ffmpeg has no decimate filter: off" >&2; PDM=0; fi
+pd_probe(){ # $1 = start (s) -> "cycles clean mode": clean = lowest maxbdiff < 0.6 x the next-lowest, mode = most common slot
+  $FF -nostdin -hide_banner -loglevel debug -noaccurate_seek -ss "$1" -i "$F" -map 0:v:0 -an -sn -dn -t 4 \
+    -vf decimate=chroma=0 -f null - 2>&1 | $BB awk '
+    function hx(s,  i, v) { v = 0; for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1; return v }
+    function cyc(  i, lo, l2) { if (n == 5 && !bad) { lo = 1; for (i = 2; i <= 5; i++) if (m[i] < m[lo]) lo = i
+        l2 = 0; for (i = 1; i <= 5; i++) if (i != lo && (!l2 || m[i] < m[l2])) l2 = i
+        C++; if (m[l2] > 0 && m[lo] < 0.6 * m[l2]) { D++; h[lo]++ } } n = 0; bad = 0 }
+    /frame drop:/ { cyc(); next }
+    /maxbdiff=/ { s = $0; sub(/.*maxbdiff=/, "", s); sub(/[^0-9a-f].*/, "", s); n++; m[n] = hx(s); if (length(s) > 12) bad = 1 }
+    END { cyc(); M = 0; for (i = 1; i <= 5; i++) if (h[i] > M) M = h[i]; printf "%d %d %d\n", C, D, M }'; }
+PD=0
+if [ "$PDM" = 2 ]; then PD=1
+elif [ "$PDM" = 1 ]; then
+  PDV=$(PDK="$F" $BB awk -F '\t' '$2 == ENVIRON["PDK"] { v = $1 } END { print v }' /tmp/ub820run.pdcache 2>/dev/null)
+  if [ -z "$PDV" ]; then
+    PDD=$(echo "$INFO" | $BB sed -n 's/.*Duration: \([0-9]*\):\([0-9]*\):\([0-9.]*\),.*/\1 \2 \3/p' | $BB head -1 | $BB awk '{printf "%d", $1*3600+$2*60+$3}')
+    PDP=""; for pc in 30 50 70; do pd_probe $((${PDD:-0} * pc / 100)) > /tmp/ub820run.pd$pc & PDP="$PDP $!"; done
+    wait $PDP
+    PDS=$($BB cat /tmp/ub820run.pd30 /tmp/ub820run.pd50 /tmp/ub820run.pd70 2>/dev/null | $BB tr '\n' ' ')
+    # 1 = pulldown, 0 = not, empty = fewer than 2 readable windows (not cached, plays as before)
+    PDV=$(echo "$PDS" | $BB awk '{ for (i = 1; i + 2 <= NF; i += 3) if ($i >= 15) { r++; if ($(i+1) >= 0.6 * $i && $(i+2) >= 0.85 * $(i+1)) k++ } }
+      END { if (k >= 2) print 1; else if (r >= 2) print 0 }')
+    $BB rm -f /tmp/ub820run.pd30 /tmp/ub820run.pd50 /tmp/ub820run.pd70
+    echo "ub820run: pulldown probe (cycles clean mode x3): $PDS-> ${PDV:-unknown}" >&2
+    [ -n "$PDV" ] && printf '%s\t%s\n' "$PDV" "$F" >> /tmp/ub820run.pdcache
+  fi
+  PD=$PDV
+fi
+if [ "$PD" = 1 ]; then
+  # software path (also replaces the hardware MPEG-4 choice above: those VOPs cannot be dropped without decoding)
+  M4HW=0; M4IN=""; CODEC=mpeg2; FPS=$PDF
+  PDVF="fps=$PDI,decimate"; [ -n "$SC" ] && PDVF="$PDVF,${SC#-vf }"
+  # -copypriorss 0: at a -ss start the copied audio would otherwise begin at the keyframe before SS (2-6 s here) while the
+  # decoded video begins at SS (audio leading video froze the picture before, see the VSTART note); now both start at SS
+  VOPT="-vf $PDVF -c:v mpeg2video -q:v 5 -g 1 -bf 0 -dct fastint -slices 8 -r $PDO -copypriorss 0"
+  echo "ub820run: pulldown: $PDI fps with 1-in-5 duplicates -> decimate -> $PDO MPEG-2 (UB820_PULLDOWN=0 = off)" >&2
+fi
+# ---- pulldown END ----
 # raw elementary-stream input (no container timestamps): give ffmpeg a frame rate and synthesise PTS/DTS
 RAWIN=""; if echo "$INFO" | $BB grep -qE '^Input #0, (hevc|h264|mpegvideo|mjpeg|cavsvideo),'; then
   TBR=$(echo "$VL" | $BB grep -oE '[0-9.]+ tbr' | $BB head -1 | $BB cut -d' ' -f1); [ -n "$TBR" ] && FPS=$TBR
@@ -73,7 +205,7 @@ if [ "$AT" != none ] && [ "$AN" -gt 0 ]; then
   while [ $i -lt $AN ]; do
     AL=$(echo "$INFO" | $BB grep 'Stream #.*Audio:' | $BB sed -n "$((i+1))p")
     C=$(echo "$AL" | $BB sed -n 's/.*Audio: \([a-z0-9_]*\).*/\1/p')
-    LL=0; [ -f /tmp/ub820.lossless ] && [ -x ${UB820_LLBIN:-$BIN/vcavsrv.lossless} ] && LL=1
+    LL=0; [ "$M4HW" != 1 ] && [ -f /tmp/ub820.lossless ] && [ -x ${UB820_LLBIN:-$BIN/vcavsrv.lossless} ] && LL=1   # DivX agent: no lossless build has the MPEG-4 patch
     case "$C" in
       dts)    if [ $LL = 1 ]; then X="copy"                 # patched vcavsrv: vcav 0x20+N -> AVD N
                 # DTS-HD MA decodes as s32p (24 bit) in ffmpeg; core/HRA as fltp. AVD 0x10 = DTS-HD MA, 5 = DTS core.
@@ -83,11 +215,31 @@ if [ "$AT" != none ] && [ "$AN" -gt 0 ]; then
       *) C2=0;;
     esac
     [ "$C2" = 1 ] && USE_LL=1
+    [ "$C2" = 1 ] && [ -z "${LL1:-}" ] && LL1="$C:$K"   # audio switching: first lossless track (picks the vcavsrv build)
+    [ "$C2" = 1 ] || [ "$K" = 1 ] || NONAC3=1                # ... and whether a lossy track is not AC-3
     [ "$C2" = 1 ] || case "$C" in
       # AAC is decoded by the player, but vcavsrv reports "PCM, no layout" and mocserver then sends 2ch PCM (downmix).
       # Multichannel AAC -> Dolby Digital 5.1 keeps the surround (2026-11-29; AAC is lossy already). Stereo AAC is copied.
-      aac)  if echo "$AL" | $BB grep -qE 'Hz, (mono|stereo|1 channels|2 channels)'; then K=0; X="copy"
-            else K=1; CH=6; X="ac3 -b:a:$i 640k -ar:a:$i 48000 -ac:a:$i 6"; fi;;
+      # ---- audio-fix BEGIN (2026-11-29; findings/format-compat.md "Track switching"): copy only plain AAC-LC mono/stereo.
+      # 2001's HE-AAC commentary (ADTS says LC 24 kHz + SBR) copied: starting on it played, but switching to it from the
+      # AC-3 track gave "ABB underflow" + a decoder halt ~9 s later = playback ended (user, 2026-11-29). HE-AAC / HE-AACv2 /
+      # other AAC profiles -> AC-3 like any other codec (2.0 or 5.1). UB820_AACCOPY=all = old rule (copy any stereo AAC).
+      # The device's ffmpeg prints no AAC profile ("Audio: aac, 48000 Hz"): look at the first frame's ADTS header instead.
+      # HE-AAC signals SBR implicitly there: object type LC at HALF the stream's rate (2001: LC 24 kHz, stream 48 kHz).
+      aac)  _lc=0; if [ "${UB820_AACCOPY:-lc}" = all ]; then _lc=1
+            elif echo "$AL" | $BB grep -qE 'Hz, (mono|stereo|1 channels|2 channels)' && ! echo "$AL" | $BB grep -q 'HE-AAC'; then
+              _ah=$($FF -nostdin -loglevel error -i "$F" -map 0:a:$i -c copy -frames:a 1 -f adts - 2>/dev/null | $BB head -c 4 | $BB hexdump -v -e '1/1 "%02x"')
+              _hz=$(echo "$AL" | $BB grep -oE '[0-9]+ Hz' | $BB head -1 | $BB cut -d' ' -f1)
+              _lc=$($BB awk -v h="$_ah" -v hz="${_hz:-0}" 'BEGIN{ if(length(h) < 6 || substr(h,1,3) != "fff"){ print 0; exit }
+                b = index("0123456789abcdef", substr(h,5,1)) - 1; c = index("0123456789abcdef", substr(h,6,1)) - 1; v = b * 16 + c
+                split("96000 88200 64000 48000 44100 32000 24000 22050 16000 12000 11025 8000", r, " ")
+                print (int(v / 64) == 1 && r[int(v / 4) % 16 + 1] == hz) ? 1 : 0 }')
+              [ "$_lc" = 1 ] || echo "ub820run: audio $i: AAC is not plain AAC-LC (ADTS ${_ah:-none}, ${_hz:-?} Hz): AC-3" >&2
+            fi
+            if [ "$_lc" = 1 ]; then K=0; X="copy"
+            else K=1; CH=6; echo "$AL" | $BB grep -qE 'Hz, (mono|stereo|1 channels|2 channels)' && CH=2
+                 X="ac3 -b:a:$i 640k -ar:a:$i 48000 -ac:a:$i $CH"; fi;;
+      # ---- audio-fix END ----
       ac3)  K=1; X="copy";;
       eac3) K=8; X="copy";;
       mp2|mp3) K=2; X="copy";;
@@ -113,7 +265,13 @@ fi
 #   TrueHD -> vcavsrv.ll_thd (CT 6)   DTS-HD MA -> ll_ma (CT 8)   DTS-HD HRA -> ll_hr (CT 7)   DTS core -> ll_core (CT 4)
 # 2026-11-28 console: MA -> IEC output "dts" bitstream (was "pcm 2D"); TrueHD -> "D1|ddg". AVR result: TBC by the user.
 if [ "${USE_LL:-0}" = 1 ] && [ -z "${UB820_LLBIN:-}" ]; then
-  case "$AC:$ACODEC" in truehd:*) LB=ll_thd;; dts:48) LB=ll_ma;; dts:46) LB=ll_hr;; dts:*) LB=ll_core;; *) LB="";; esac
+  # audio switching (2026-11-29): starting on a lossy track of a file that also has a lossless one -> the build of the
+  # file's first lossless track. Live test (DTS core + AC-3): ll2_core labels both correctly after every switch (decoder-open
+  # report: AC-3 -> 0, others -> P1); ll_all left DTS core as PCM (CT 2) after the switch; plain .lossless = PCM too.
+  # Only when every lossy track is AC-3: an ll2 build labels any other codec (AAC, E-AC-3, MP3) with its P1 value at
+  # decoder open; then ll_all (= .lossless + play-time table, same as plain .lossless for those codecs) is used.
+  case "$AC:$ACODEC" in truehd:*|dts:*) LLF="$AC:$ACODEC";; *) LLF=""; [ "${NONAC3:-0}" = 0 ] && LLF="${LL1:-}";; esac
+  case "$LLF" in truehd:*) LB=ll_thd;; dts:48) LB=ll_ma;; dts:46) LB=ll_hr;; dts:*) LB=ll_core;; *) LB=all;; esac
   # 2026-11-29: vcavsrv.ll_all = .lossless + play-time CT table @0x1db88 fixed (TrueHD 6, DTS 4, HRA 7, MA 8; no P1).
   # The old ll_* got overwritten to PCM by the per-event report (findings/hd-audio-output.md section 13/14). Atmos confirmed.
   # ll2_* = ll_all + P1 (decoder-open report = same CT), so HDMI switches when the decoder opens, not ~1 s into play.
@@ -121,7 +279,18 @@ if [ "${USE_LL:-0}" = 1 ] && [ -z "${UB820_LLBIN:-}" ]; then
   elif [ -n "$LB" ] && [ -x $BIN/vcavsrv.ll_all ]; then LB=ll_all; fi
   [ -n "$LB" ] && [ -x $BIN/vcavsrv.$LB ] && UB820_LLBIN=$BIN/vcavsrv.$LB && echo "ub820run: lossless: $UB820_LLBIN" >&2
 fi
-SSO=""; [ -n "$SS" ] && SSO="-ss $SS"
+# DivX agent: hardware MPEG-4: -fflags +genpts before -i; the decoder's codec info gets the real size and rate
+if [ "$M4HW" = 1 ]; then DECOPT="$DECOPT $M4IN"
+  case "$FPS" in 23.98) M4F=23.976;; 29.97|59.94|[0-9]*) M4F=$FPS;; *) M4F=25;; esac
+  APL="$APL --size ${W:-1920}x${H:-1080} --fps $M4F"; fi
+# ---- seek-polish BEGIN (2026-11-29 later): audio and video start together after a seek. With ffmpeg's default
+# accurate seek, a TRANSCODED audio track (2001: AAC -> AC-3) is decoded and dropped up to the exact target while the
+# copied video starts at the keyframe before it: the TS had audio 3.46 s after the video (device ffmpeg, 2001 at
+# 1335 s) = picture first, sound ~3.5 s later. -noaccurate_seek starts both at the keyframe (0.34 s apart, the open-GOP
+# leading pictures). Copied audio was already aligned (Oppenheimer: -0.06 s). UB820_ACCSEEK=1 = the old way.
+NAS=""; [ "${UB820_ACCSEEK:-0}" != 1 ] && NAS="-noaccurate_seek"
+# ---- seek-polish END ----
+SSO=""; [ -n "$SS" ] && SSO="$NAS -ss $SS"
 # Audio starting well before the first video frame (BHD: audio 0.000 s, video 1.364 s) made the decoder start its
 # clock on the audio and freeze the picture ~1.2 s right after the start (2026-11-28). From the top, start at the
 # first video packet instead. UB820_VSTART=0 turns it off.
@@ -143,7 +312,10 @@ SNAP=""; if echo "$INFO" | $BB grep -q '^Input #0, matroska' && [ "$VOPT" = "-c:
       $BB sed -n 's/.* pkt_pts_time:\([0-9.]*\) .*/\1/p' | $BB sort -n | $BB awk '{p[NR]=$1} END{ if(NR<60) exit;
       d=(p[NR-10]-p[11])/(NR-21); n=split("1001/24000 1/24 1/25 1001/30000 1/30 1/50 1001/60000 1/60",c," ");
       be=1; for(i=1;i<=n;i++){ split(c[i],q,"/"); f=q[1]/q[2]; e=(d-f)/f; if(e<0)e=-e; if(e<be){be=e; bc=c[i]} } if(be<0.005) print bc }')
-    [ -n "$FS" ] && echo "ub820run: matroska: measured frame period $FS s" >&2; fi
+    [ -n "$FS" ] && echo "ub820run: matroska: measured frame period $FS s" >&2
+    # 24p agent: the measured rate also drives the output clock / 24p choice below (header said e.g. "23.81 fps")
+    case "$FS" in 1001/24000) FPS=23.976;; 1/24) FPS=24;; 1/25) FPS=25;; 1001/30000) FPS=29.97;; 1/30) FPS=30;;
+                  1/50) FPS=50;; 1001/60000) FPS=59.94;; 1/60) FPS=60;; esac; fi
   if [ -n "$FS" ]; then
     # ffmpeg 7.1's matroska path gives B-frames DTS == PTS and its non-monotonic-DTS fix-up then mangles their PTS
     # (groups of frames 1 tick apart -> judder; 2026-11-28 capture). Rebuild DTS = first PTS + (N - 3) frames in the
@@ -151,51 +323,83 @@ SNAP=""; if echo "$INFO" | $BB grep -q '^Input #0, matroska' && [ "$VOPT" = "-c:
     # Starting mid-file (-ss: resume, seek, session renewal) on an open-GOP stream: the frames after the keyframe can be
     # displayed up to ~5 frames BEFORE it, so N-3 puts their DTS after their PTS; ffmpeg 7.1 then "replaces by guess"
     # (PTS/DTS 1 tick apart for the rest of the run = uneven, slow-looking motion; 2001, 2026-11-29). N-8 is clean there.
-    VOPT="-c:v copy -bsf:v 'setts=dts=round((STARTPTS*TB+(N-3)*($FS))/TB)'"
-    VOPTS="-c:v copy -bsf:v 'setts=dts=round((STARTPTS*TB+(N-${UB820_DTSK:-8})*($FS))/TB)'"
+    # ---- seek-polish BEGIN (2026-11-29, regression check): "pts=PTS" must be explicit. ffmpeg 7.1's setts sets
+    # pts = its ts expression when no pts= is given, and the default ts is the INPUT DTS (libavcodec/bsf/setts.c:
+    # VAR_TS = dts; new_pts = new_ts). So this filter replaced every PTS by the demuxer's guessed DTS = decode order:
+    # all B-frame reordering lost. Oppenheimer (x264 1080p, B-pyramid) showed 18 pictures/s (every 4th frame
+    # dropped) at 24p AND at 59.94 Hz, from the start and after seeks. Device TS check: PTS deltas in decode order
+    # were all +1 frame before, +4/+2/+1/+3 (I P B b b) now. UB820_SETTSPTS=0 = the old string (A/B tests).
+    # pts = max(PTS, new DTS): after a -ss start the open-GOP leading pictures (RASL, not decodable there) are shown
+    # before the keyframe and would get PTS < DTS ("Invalid DTS ... replacing by guess" = 1-tick PTS groups); only
+    # those few are clamped, every other PTS is the file's own. (The \, is a comma inside the -bsf list.)
+    _X3="round((STARTPTS*TB+(N-3)*($FS))/TB)"; _XS="round((STARTPTS*TB+(N-${UB820_DTSK:-12})*($FS))/TB)"
+    # DTS headroom after a -ss start: 2001 (HEVC open GOP) starts at a CRA with 7-8 leading pictures shown before it,
+    # plus 2 frames of reordering, so a DTS of START + (N-8) frames is LATER than the PTS for most of the run (470 of
+    # 693 frames had to be clamped = duplicate PTS = 21.6 pictures/s). Measured need: 9-10 frames (2001 at 1275/1335 s),
+    # 2 (Oppenheimer). UB820_DTSK default is now 12 (set above).
+    # UB820_SETTSPTS: 1 = the file's PTS, clamped to >= DTS (default); 2 = the same snapped to the frame grid;
+    # 0 = the old string (PTS = the demuxer's guessed DTS).
+    _G="round((STARTPTS*TB+round((PTS-STARTPTS)*TB/($FS))*($FS))/TB)"
+    case "${UB820_SETTSPTS:-1}" in
+      0) _P3=""; _PS="";;
+      2) _P3="pts=max($_G\,$_X3):"; _PS="pts=max($_G\,$_XS):";;
+      *) _P3="pts=max(PTS\,$_X3):"; _PS="pts=max(PTS\,$_XS):";;
+    esac
+    VOPT="-c:v copy -bsf:v 'setts=${_P3}dts=$_X3'"
+    VOPTS="-c:v copy -bsf:v 'setts=${_PS}dts=$_XS'"
+    # ---- seek-polish END ----
     echo "ub820run: matroska: rebuilding video DTS on the $FS s frame grid" >&2
     # (old experiment, UB820_SNAP=2: second copy-only ffmpeg snapping PTS too; it made things worse)
     if [ "${UB820_SNAP:-1}" = 2 ]; then SID="-streamid 0:4113"; i=0; while [ $i -lt "${AN:-0}" ] && [ "$AT" != none ]; do SID="$SID -streamid $((i+1)):$((4352+i))"; i=$((i+1)); done
       SNAP=" | $FFX -hide_banner -loglevel error -nostdin -i - -map 0 -c copy -bsf:v 'setts=pts=round(round(PTS*TB/($FS))*($FS)/TB):dts=round((round(STARTPTS*TB/($FS))+N-3)*($FS)/TB)' $SID -f mpegts -mpegts_flags +resend_headers -pcr_period 20 -"; fi
   fi
 fi
-# ---- subtitles: pick a source -> SUBFILE (an .srt/.vtt subovl reads; it re-reads it while the extractor grows it)
-SRT=/tmp/ub820.srt; SUBFILE=""; SUBX=""; SUBPID=""; EXPID=""; SUBKEY=""
-: > /tmp/ub820run.subtracks
-SN=0; echo "$INFO" | $BB grep 'Stream #.*Subtitle:' | while read -r SLINE; do
-  SC=$(echo "$SLINE" | $BB sed -n 's/.*Subtitle: \([a-z0-9_]*\).*/\1/p')
-  SLG=$(echo "$SLINE" | $BB sed -n 's/.*Stream #0:[0-9]*(\([a-z]*\)).*/\1/p')
-  case "$SC" in subrip|srt|ass|ssa|mov_text|webvtt|text) K=text;; *) K=bitmap;; esac
-  echo "$SN $SC ${SLG:-und} $K" >> /tmp/ub820run.subtracks; SN=$((SN+1))
-done
+# DivX agent: hardware MPEG-4 bitstream filters, in front of the matroska DTS rebuild when there is one (MKV MPEG-4
+# with B-frames gets the same guessed, non-monotonic DTS as H.264 there)
+if [ "$M4HW" = 1 ]; then M4B="mpeg4_unpack_bframes,dump_extra=freq=keyframe"
+  case "$VOPT" in *"-bsf:v '"*) VOPT=$(echo "$VOPT" | $BB sed "s/-bsf:v '/-bsf:v '$M4B,/")
+                                  [ -n "${VOPTS:-}" ] && VOPTS=$(echo "$VOPTS" | $BB sed "s/-bsf:v '/-bsf:v '$M4B,/");;
+                  *) VOPT="-c:v copy -bsf:v $M4B";; esac; fi
+# ---- subtitles BEGIN (subtitle switching, 2026-11-29: ub820sub.sh, subdump, subovl --src-file; player/subovl.md) ----
+# Track list /tmp/ub820run.subtracks: embedded "N codec lang text|bitmap [title]" (N = ffmpeg 0:s:N; only codecs we can
+# draw) + sidecar files next to the media "xK ext lang file PATH". The choice SUBSEL (none | N | xK) is applied by
+# ub820sub.sh start (below, before the first session); the SUBTITLE key / web remote change it live (ub820sub.sh set).
+SUBSEL=none; SUBON=""; SUBPID=""
+echo "$INFO" | $BB awk '
+  function out(){ if(on && kind != "") { lg = lang; if (lg == "") lg = "und"; tt = ""; if (title != "") tt = " " title; print n " " codec " " lg " " kind tt } on = 0 }
+  /^ *Stream #/ { out() }
+  /^ *Stream #.*Subtitle:/ { on = 1; l = $0; codec = l; sub(/.*Subtitle: /, "", codec); sub(/[ ,(].*/, "", codec)
+    lang = ""; if (match(l, /\([a-z]+\): Subtitle:/)) { lang = substr(l, RSTART + 1); sub(/\).*/, "", lang) }
+    kind = ""; if (codec ~ /^(subrip|srt|ass|ssa|mov_text|webvtt|text)$/) kind = "text"; else if (codec ~ /^(dvd_subtitle|hdmv_pgs_subtitle)$/) kind = "bitmap"
+    title = ""; if (l ~ /\(forced\)/) title = "forced"; n = ns++; next }
+  on && /^ +title +: / { t = $0; sub(/^ +title +: /, "", t); gsub(/[ \t]+$/, "", t); title = (title == "forced" ? t " (forced)" : t) }
+  END { out() }' > /tmp/ub820run.subtracks
+SD_DIR=${F%/*}; SD_B=${F##*/}; SD_B=${SD_B%.*}
+$BB ls -1 "$SD_DIR" 2>/dev/null | $BB awk -v b="$SD_B" '
+  { x = tolower($0); if (x !~ /\.(srt|vtt|ass|ssa)$/) next; all[++na] = $0; if (index($0, b) == 1) pre[++np] = $0 }
+  END { if (np) for (i = 1; i <= np; i++) print pre[i]; else if (na <= 3) for (i = 1; i <= na; i++) print all[i] }' |
+  while IFS= read -r SDF; do x=${SDF##*.}; r=${SDF%.*}; case "$r" in "$SD_B"*) r=${r#"$SD_B"};; esac
+    r=$(printf '%s' "$r" | $BB sed 's/^[._ -]*//; s/ /_/g'); [ -n "$r" ] || r=und
+    echo "x$($BB grep -c ' file ' /tmp/ub820run.subtracks) $(echo "$x" | $BB tr A-Z a-z) $r file $SD_DIR/$SDF" >> /tmp/ub820run.subtracks
+  done
 case "$ST" in
   none|"") ;;
-  auto) for x in srt SRT vtt VTT; do [ -r "${F%.*}.$x" ] && { SUBFILE="${F%.*}.$x"; break; }; done
-        [ -n "$SUBFILE" ] || ST=$($BB awk '$4=="text"{print $1; exit}' /tmp/ub820run.subtracks)
-        [ -n "$SUBFILE$ST" ] || echo "ub820run: subtitles auto: no sidecar file and no text subtitle stream" >&2;;
-  *[!0-9]*) if [ -r "$ST" ]; then SUBFILE="$ST"; else echo "ub820run: subtitle file $ST not readable" >&2; fi; ST="";;
+  auto) SUBSEL=$($BB awk -v f="${F%.*}" '$4=="file"{ q=$0; for(i=1;i<=4;i++) sub(/^[^ ]* /,"",q); x=tolower(q); sub(/.*\./,"",x)
+          if((x=="srt"||x=="vtt") && substr(q,1,length(q)-4)==f){print $1; exit} }' /tmp/ub820run.subtracks)
+        [ -n "$SUBSEL" ] || SUBSEL=$($BB awk '$4=="text" && $3=="eng"{print $1; exit}' /tmp/ub820run.subtracks)
+        [ -n "$SUBSEL" ] || SUBSEL=$($BB awk '$4=="text"{print $1; exit}' /tmp/ub820run.subtracks)
+        [ -n "$SUBSEL" ] || { SUBSEL=none; echo "ub820run: subtitles auto: no sidecar file and no text subtitle stream" >&2; };;
+  x[0-9]*|[0-9]*) if $BB awk -v n="$ST" '$1==n{f=1} END{exit !f}' /tmp/ub820run.subtracks; then SUBSEL=$ST
+           else echo "ub820run: no subtitle track $ST we can show" >&2; fi;;
+  *) if [ -r "$ST" ]; then SUBSEL=$ST; else echo "ub820run: subtitle file $ST not readable" >&2; fi;;
 esac
-case "$ST" in ''|*[!0-9]*) ;; *)
-  SL=$($BB awk -v n="$ST" '$1==n' /tmp/ub820run.subtracks)
-  if [ -z "$SL" ]; then echo "ub820run: no subtitle stream $ST" >&2
-  else SCODEC=$(echo "$SL" | $BB awk '{print $2}'); SLANG=$(echo "$SL" | $BB awk '{print $3}')
-    if echo "$SL" | $BB grep -q ' bitmap$'; then echo "ub820run: subtitle stream $ST is $SCODEC: bitmap subtitles not supported yet" >&2
-    else SUBFILE=$SRT; SUBKEY="$F|$ST|$($BB stat -c %s "$F" 2>/dev/null)"
-      if [ -s $SRT ] && [ "$($BB cat $SRT.key 2>/dev/null)" = "$SUBKEY" ]; then echo "ub820run: subtitles: stream $ST ($SCODEC, $SLANG), cached $SRT" >&2
-      else NICE=""; $BB nice -n 0 true 2>/dev/null && NICE="$BB nice -n 10"
-        # whole-file demux (needed for seeks); runs alongside playback, the overlay picks cues up as they appear
-        SUBX="$NICE $FF -hide_banner -loglevel error -nostdin -y -i \"\$F\" -map 0:s:$ST -flush_packets 1 -f srt $SRT"
-        echo "ub820run: subtitles: stream $ST ($SCODEC, $SLANG), extracting to $SRT in the background" >&2
-      fi
-    fi
-  fi;;
-esac
-if [ -n "$SUBFILE" ] && [ "$MODE" = --4k ] && [ "${UB820_SUBS_4K:-1}" = 0 ]; then   # 4K route now default for all; overlay draws there (2026-11-28)
-  echo "ub820run: subtitles are not supported in 4K mode yet (plane 7 untested there; UB820_SUBS_4K=1 to try)" >&2; SUBFILE=""; SUBX=""; fi
-if [ -n "$SUBFILE" ] && [ ! -x $BIN/subovl ]; then echo "ub820run: $BIN/subovl missing: no subtitles" >&2; SUBFILE=""; SUBX=""; fi
-# On-screen "Paused" label (subovl --osd). Without subtitles, run subovl on an empty file just for the label. UB820_OSD=0 = off.
-SUBOSD=""; if [ "${UB820_OSD:-1}" != 0 ] && [ -x $BIN/subovl ]; then SUBOSD=--osd
-  [ -z "$SUBFILE" ] && { : > /tmp/ub820run.empty.srt; SUBFILE=/tmp/ub820run.empty.srt; }; fi
+if [ "$MODE" = --4k ] && [ "${UB820_SUBS_4K:-1}" = 0 ]; then SUBSEL=none; echo "ub820run: subtitles off on the 4K route (UB820_SUBS_4K=0)" >&2; fi
+[ -x $BIN/ub820sub.sh ] || [ -r $BIN/ub820sub.sh ] || { [ "$SUBSEL" != none ] && echo "ub820run: $BIN/ub820sub.sh missing: no subtitles" >&2; SUBSEL=none; }
+# subovl runs for the "Paused" / seek / track-switch OSD and the info panel (UB820_OSD=0: only while subtitle tracks exist)
+SUBOSD=""; [ "${UB820_OSD:-1}" != 0 ] && SUBOSD=--osd
+[ -x $BIN/subovl ] && { [ -n "$SUBOSD" ] || [ -s /tmp/ub820run.subtracks ]; } && SUBON=1
+[ "$SUBSEL" != none ] && echo "ub820run: subtitles: $SUBSEL ($($BB awk -v n="$SUBSEL" '$1==n{print $2, $3; exit}' /tmp/ub820run.subtracks))" >&2
+# ---- subtitles END ----
 case "$VC" in hevc) VN=HEVC;; h264) VN=H.264;; mpeg2video) VN=MPEG-2;; mpeg1video) VN=MPEG-1;; vc1) VN=VC-1;; mpeg4) VN="MPEG-4 ASP";;
   *) VN=$(echo "$VC" | $BB tr a-z A-Z);; esac
 VP=$(echo "$VL" | $BB sed -n 's/.*Video: [a-z0-9_]* (\([^)]*\)).*/\1/p'); [ -n "$VP" ] && VN="$VN $VP"
@@ -203,10 +407,11 @@ HDR=SDR; case "$VL" in *smpte2084*) HDR=HDR10;; *arib-std-b67*) HDR=HLG;; *", no
 echo "$INFO" | $BB grep -q 'DOVI' && HDR="Dolby Vision"; [ -n "$HDR" ] && HDR=" $(printf '\302\267') $HDR"
 BR=$(echo "$INFO" | $BB sed -n 's/.*Duration:.*bitrate: \([0-9]*\) kb\/s.*/\1/p' | $BB head -1)
 VX=""; [ "${VOPT#-c:v copy}" = "$VOPT" ] && VX=" \302\273 converted to MPEG-2"
-SD="Subtitles: off"; case "$SUBFILE" in "") ;; /tmp/ub820run.empty.srt) ;; $SRT) SD="Subtitles: on (track $((ST+1)))";; *) SD="Subtitles: on (${SUBFILE##*/})";; esac
+SD="Subtitles: off"; [ "$SUBSEL" != none ] && SD="Subtitles: on"   # subovl shows the live /tmp/ub820sub.state instead
 T0=${F##*/}; T0=${T0%.*}
 printf '%s\nVideo: %s \302\267 %s \302\267 %s fps%s%s%s\n%s\n' "$T0" "$VN" "${RES%x*}$(printf '\303\227')${RES#*x}" "${FPS:-?}" "$HDR" \
   "$([ -n "$BR" ] && $BB awk -v b="$BR" 'BEGIN{printf " \302\267 %.1f Mbit/s", b/1000}')" "$VX" "$SD" > /tmp/ub820run.info
+echo "ub820run: file=$F start=${SS:-0}s ui=${UB820_UI:-0}" >&2   # seek-polish: which film / position (log)
 echo "ub820run: video=$VC ${W}x${H} -> $CODEC ($( [ "${VOPT#-c:v copy}" != "$VOPT" ] && echo copy || echo transcode)), audio[$AT]=${AC:-none} -> ${ACODEC:-none}, $MODE" >&2
 # Pin the streaming ffmpeg to CPU 2 when video is copied (software video transcodes need all cores): with ffmpeg free to run on the cores
 # vcavsrv's decoder threads use, live audio transcoding made the video stall ~0.3 s every ~5 s (2026-11-28; nice and
@@ -217,27 +422,82 @@ FFR=${UB820_FFRUN-$( [ "${VOPT#-c:v copy}" != "$VOPT" ] && echo "-c 0x4")}   # t
 CMD="$FFX -hide_banner -loglevel error -nostdin $SSO $RAWIN $DECOPT -i \"\$F\" -map 0:v:0 $VOPT0 $AOPT -f mpegts -mpegts_flags +resend_headers -streamid 0:4113 -pcr_period 20 -$SNAP"
 [ -n "${UB820_TEE:-}" ] && CMD="$CMD | $BB head -c ${UB820_TEEMAX:-120000000} | $BB tee $UB820_TEE"   # test knob: capture what ub820play gets
 if [ -n "${UB820_DRY:-}" ]; then echo "$CMD | $PL --codec $CODEC $MODE $APL -"
-  [ -n "$SUBX" ] && echo "$SUBX &"; [ -n "$SUBFILE" ] && echo "$BIN/subovl \"$SUBFILE\" ${UB820_SUBOPT:-} &"; exit 0; fi
-start_subs(){ [ -n "$SUBFILE" ] || return 0
+  echo "subtitles: $SUBSEL ($BIN/ub820sub.sh start); overlay: ${SUBON:+$BIN/subovl --src-file /tmp/ub820sub.src $SUBOSD ${UB820_SUBOPT:-} &}"; exit 0; fi
+start_subs(){ [ -n "$SUBON" ] || return 0
   SR=""; [ -x $BIN/runlow ] && SR="$BIN/runlow -c 0x4"      # keep it off the decoder's CPUs (see the ffmpeg pinning)
-  $SR $BIN/subovl "$SUBFILE" $SUBOSD ${UB820_SUBOPT:-} >> /tmp/subovl.log 2>&1 < /dev/null & SUBPID=$!; }
+  $SR $BIN/subovl --src-file /tmp/ub820sub.src $SUBOSD ${UB820_SUBOPT:-} >> /tmp/subovl.log 2>&1 < /dev/null & SUBPID=$!; }
 stop_subs(){ [ -n "$SUBPID" ] || return 0; kill "$SUBPID" 2>/dev/null; wait "$SUBPID" 2>/dev/null; SUBPID=""; }
-stop_extract(){ [ -n "$EXPID" ] || return 0
-  if kill -0 "$EXPID" 2>/dev/null; then kill "$EXPID" 2>/dev/null; wait "$EXPID" 2>/dev/null   # incomplete: no cache key
-  elif wait "$EXPID" 2>/dev/null; then echo "$SUBKEY" > $SRT.key; fi; EXPID=""; }
+stop_extract(){ [ -r $BIN/ub820sub.sh ] && $BB sh $BIN/ub820sub.sh stop 2>> /tmp/subovl.log; return 0; }   # subtitle switching: extractor off
 # ---- ub820keys BEGIN: remote-control daemon (IR/CEC/LAN keys -> ub820play ctl; findings/remote-keys.md) ----
 # Runs for the whole playback (all renewal sessions); stopped before homerestore and on any exit. UB820_KEYS=0 = off.
 KEYPID=""
 start_keys(){ [ "${UB820_KEYS:-1}" != 0 ] && [ -x $BIN/ub820keys ] || return 0
-  $BIN/ub820keys --log /tmp/ub820keys.log < /dev/null > /dev/null 2>&1 & KEYPID=$!; }
-stop_keys(){ [ -n "$KEYPID" ] || return 0; kill "$KEYPID" 2>/dev/null; wait "$KEYPID" 2>/dev/null; KEYPID=""; }
+  $BIN/ub820keys --log /tmp/ub820keys.log --sub-key ${UB820_SUBKEY:-0x150} --block 0xa,0x125,${UB820_SUBKEY:-0x150} < /dev/null > /dev/null 2>&1 & KEYPID=$!; }   # subtitles key: POP-UP MENU (0x150) by default, the remote has no SUBTITLE key; UB820_SUBKEY=0x.. overrides (blocked from AM like PLAY/PLAYBACK INFO)
+stop_keys(){ [ -n "$KEYPID" ] || return 0; kill "$KEYPID" 2>/dev/null
+  # 24p agent, 2026-11-29: bounded wait. A ub820keys that ignored SIGTERM kept this script in wait for good, so the
+  # home and output-clock restore never ran (0x1b stayed NTSC at the home screen). 3 s, then SIGKILL.
+  _i=0; while [ $_i -lt 15 ] && kill -0 "$KEYPID" 2>/dev/null; do $BB sleep 0.2; _i=$((_i+1)); done
+  kill -0 "$KEYPID" 2>/dev/null && { kill -9 "$KEYPID" 2>/dev/null; echo "ub820run: ub820keys ignored SIGTERM: killed" >&2; }
+  wait "$KEYPID" 2>/dev/null; KEYPID=""; }
 # ---- ub820keys END ----
 # output clock family restore (see "output clock" below): only on a real stop, never on a seek restart
 restore_tvs(){ [ -f /tmp/ub820run.tvs ] && [ -x $BIN/mocset ] || return 0
   [ "${KEEP_TVS:-0}" = 1 ] || [ -f /tmp/ub820run.nohome ] && return 0
   v=$($BB cat /tmp/ub820run.tvs); $BB rm -f /tmp/ub820run.tvs
   case "$v" in 0|1|2) $BIN/mocset 0x1b=$v >/dev/null 2>&1; echo "ub820run: output clock restored (0x1b=$v)" >&2;; esac; }
-cleanup(){ stop_keys; stop_subs; stop_extract; [ -n "${VBIN:-}" ] && $BB umount -l "${VREAL:-/usr/local/bin/vcavsrv}" 2>/dev/null; restore_tvs; }   # ub820keys: +stop_keys
+# ---- resume points + next episode BEGIN (2026-11-29; native-access/player/resume.md) ----
+# Only for plays started from a UI: media.cgi start_play, the admin panel and our own next-episode chain set UB820_UI=1
+# (seek restarts keep the value via /tmp/ub820run.ui). Direct runs (test tools, other agents) never write /conf and
+# never chain to another file.
+#  * resume store /conf/ub820resume (jffs2, ~300 KB free): "id<TAB>pos<TAB>dur<TAB>path" per line, newest first, max
+#    UB820_RESUME_MAX (4: the user wants only the 4 newest; older ones drop off); id = cksum of the path. Rewritten at most once per stop (rs_save), never during play,
+#    skipped for seek restarts (marker /tmp/ub820run.seek from media.cgi) and when nothing changed. Watched past 95 %
+#    or less than 60 s in -> the entry is dropped.
+#  * next episode: the following video file in library order (ls -1F, like media.cgi), if the folder is under a TV
+#    share or holds UB820_NEXT_MIN (3) video files, and is not a source root. /tmp/ub820run.next = its path (web
+#    remote button). At a natural end (rc 0, no stop command, >= 90 % in) the overlay shows a countdown
+#    (/tmp/ub820run.prompt, subovl --prompt); OK / timeout -> this script execs itself on the next file, RETURN /
+#    STOP (ub820keys, web, panel write /tmp/ub820run.answer) -> normal stop. UB820_NEXT=0 = off, UB820_NEXT_WAIT=10 s.
+RS_UI=${UB820_UI:-0}; RS_STORE=${UB820_RSF:-/conf/ub820resume}; RS_ARMED=""; RS_DONE=""; PRPID=""
+echo "$RS_UI" > /tmp/ub820run.ui; : > /tmp/ub820run.next; $BB rm -f /tmp/ub820run.prompt /tmp/ub820run.answer
+rs_save(){ [ -n "$RS_ARMED" ] && [ -z "$RS_DONE" ] || return 0; RS_DONE=1; [ "$RS_UI" = 1 ] || return 0
+  [ -f /tmp/ub820run.seek ] && { $BB rm -f /tmp/ub820run.seek; return 0; }        # seek restart: the new run carries on
+  [ /tmp/ub820play.status -nt /tmp/ub820run.base ] || return 0                     # no player status from this session
+  _p=$($BB sed -n 's/.* pos=\([0-9.]*\).*/\1/p' /tmp/ub820play.status); [ -n "$_p" ] || return 0
+  case "$F" in *"	"*|*"
+"*) return 0;; esac
+  _b=$($BB cat /tmp/ub820run.base 2>/dev/null); [ -n "$_b" ] && BASE=$_b    # seek-polish: in-session seeks move it (also on a kill)
+  _P=$($BB awk -v b="${BASE:-0}" -v p="$_p" 'BEGIN{printf "%d", b+p}'); _D=$($BB awk '{printf "%d", $1; exit}' /tmp/ub820run.dur 2>/dev/null)
+  _K=$($BB awk -v p="$_P" -v d="${_D:-0}" 'BEGIN{print (p >= 60 && (d <= 0 || p < 0.95 * d)) ? 1 : 0}')
+  # ---- seek-polish BEGIN (2026-11-29 night): a play that stops before 60 s keeps the earlier entry (user: Continue
+  # Oppenheimer -> "Start from the beginning" -> 55 s -> HOME: the 2:36 entry was deleted). Only a film watched past
+  # 95 % drops its entry now. ----
+  if [ "$_K" = 0 ] && $BB awk -v p="$_P" -v d="${_D:-0}" 'BEGIN{exit !(p < 60 && (d <= 0 || p < 0.95 * d))}'; then
+    echo "ub820run: stopped at ${_P}s (< 60 s): resume point left as it was" >&2; return 0; fi
+  # ---- seek-polish END ----
+  _I=$(printf '%s' "$F" | $BB cksum | $BB cut -d' ' -f1)
+  _O=$($BB awk -F '\t' -v i="$_I" '$1 == i {print NR ":" $2; exit}' $RS_STORE 2>/dev/null)
+  if [ "$_K" = 1 ]; then [ "$_O" = "1:$_P" ] && return 0; else [ -n "$_O" ] || return 0; fi   # nothing changes
+  { [ "$_K" = 1 ] && printf '%s\t%s\t%s\t%s\n' "$_I" "$_P" "${_D:-0}" "$F"
+    $BB awk -F '\t' -v i="$_I" 'NF >= 4 && $1 != i' $RS_STORE 2>/dev/null | $BB head -n $((${UB820_RESUME_MAX:-4} - 1)); } > /tmp/ub820resume.tmp
+  if $BB cp /tmp/ub820resume.tmp $RS_STORE.new 2>/dev/null && $BB mv -f $RS_STORE.new $RS_STORE; then
+    [ "$_K" = 1 ] && echo "ub820run: resume point saved at ${_P}s" >&2 || echo "ub820run: resume point dropped (${_P}s of ${_D:-?}s)" >&2
+  else $BB rm -f $RS_STORE.new; echo "ub820run: resume point NOT saved (/conf full?)" >&2; fi
+  $BB rm -f /tmp/ub820resume.tmp; }
+rs_cleanup(){ [ -n "$PRPID" ] && { kill "$PRPID" 2>/dev/null; wait "$PRPID" 2>/dev/null; PRPID=""; }
+  $BB rm -f /tmp/ub820run.prompt /tmp/ub820run.ui /tmp/ub820run.next; rs_save; }   # ui/next: no stale flag for later direct runs
+if [ "$RS_UI" = 1 ] && [ "${UB820_NEXT:-1}" != 0 ]; then
+  _d=${F%/*}; _b=${F##*/}; _t=0; case "$F" in /tmp/nas/TV/*|/tmp/nas/*/TV/*|/tmp/nas/tv/*|/tmp/nas/*/tv/*) _t=1;; esac
+  $BB grep -q " $_d " /proc/mounts && _t=-1                                       # a source root: never chain
+  [ "$_t" -ge 0 ] && $BB ls -1F "$_d" 2>/dev/null | $BB awk -v b="$_b" -v t="$_t" -v m="${UB820_NEXT_MIN:-3}" '
+    /^[.@]/ || /\/$/ { next } { n = $0; sub(/[*|=@]$/, "", n); x = tolower(n); e = x; sub(/.*\./, "", e)
+      if (e !~ /^(mkv|mp4|m4v|mov|m2ts|mts|ts|avi|wmv|asf|mpg|mpeg|vob|webm|flv|ogv|ogm|wtv|divx|3gp|m2v|h264|264|hevc|265)$/) next
+      if (x ~ /(^|[^a-z])sample([^a-z]|$)/) next; v[++c] = n; if (n == b) me = c }
+    END { if (me && me < c && (t == 1 || c >= m)) print v[me + 1] }' | { IFS= read -r _n && printf '%s/%s\n' "$_d" "$_n"; } > /tmp/ub820run.next
+  [ -s /tmp/ub820run.next ] && echo "ub820run: next episode: $($BB cat /tmp/ub820run.next)" >&2
+fi
+# ---- resume points + next episode END (part 1; part 2 after the session loop) ----
+cleanup(){ $BB rm -f /tmp/ub820run.seekcmd; rs_cleanup; stop_keys; stop_subs; stop_extract; [ -n "${VBIN:-}" ] && $BB umount -l "${VREAL:-/usr/local/bin/vcavsrv}" 2>/dev/null; restore_tvs; }   # ub820keys: +stop_keys
 trap cleanup EXIT
 trap 'exit 143' TERM INT HUP
 # ---- native-player recovery BEGIN (findings/native-player-recovery.md) ----
@@ -292,10 +552,11 @@ if [ "${UB820_RECOVER:-1}" != 0 ] && ! $BB pidof ub820play >/dev/null; then
 fi
 # ---- native-player recovery END ----
 # one overlay at a time: stop leftovers from an earlier run (SIGTERM; they clear LOSD0 on the way out)
-if [ -n "$SUBFILE" ] && $BB pidof subovl >/dev/null; then $BB killall subovl 2>/dev/null
+if [ -n "$SUBON" ] && $BB pidof subovl >/dev/null; then $BB killall subovl 2>/dev/null
   for i in 1 2 3; do $BB pidof subovl >/dev/null || break; $BB sleep 1; done; fi
-[ -n "$SUBFILE" ] && : > /tmp/subovl.log         # one log per run (tmpfs)
-if [ -n "$SUBX" ]; then $BB rm -f $SRT $SRT.key; eval "exec $SUBX" < /dev/null & EXPID=$!; fi   # exec: EXPID is ffmpeg itself
+[ -n "$SUBON" ] && : > /tmp/subovl.log         # one log per run (tmpfs)
+# subtitle switching: no stale source / message from an earlier run before the overlay starts
+: > /tmp/ub820sub.src; $BB rm -f /tmp/ub820osd.msg
 # HD mode: make the UI plane fully transparent so the video shows full screen (gserver restores it on the next redraw)
 [ "$MODE" = --hd ] && [ -x $BIN/flipclear ] && $BIN/flipclear >/dev/null 2>&1
 # Session renewal: vcavsrv allows ~300 transfers per session (~1.26 GB with 4 MiB writes). ub820play stops cleanly at
@@ -306,9 +567,31 @@ if [ -n "$SUBX" ]; then $BB rm -f $SRT $SRT.key; eval "exec $SUBX" < /dev/null &
 #  * otherwise: vcavsrv.v24 = stock + 4 bytes (video class table 0x1dc70: 1080p/2160p 23.976/24 -> class 8) so the
 #    first-picture report keeps the film's real 24p VideoFormat code and mocserver outputs 2160p24 instead of 50p
 #    (findings/video-24p.md). The ll builds carry the same 4 bytes. UB820_24P=0 = stock vcavsrv for non-lossless plays.
+# ---- 24p output BEGIN (24p agent, 2026-11-29; findings/video-24p-fix.md) ----
+# 23.976/24 fps films go out at 2160p23.976/24 (the TV's 24p mode) when two things hold:
+#  1. vcavsrv reports the film's real 24p VideoFormat: vcavsrv.v24 (class table 0x1dc70 -> 8, plus 0x5b60 0x28->0x2a:
+#     AVD size class 5, which every 1080p stream reports, takes the rate-based 1080p case), so mocserver
+#     switches HDMI to 24p. Lossless mode uses vcavsrv.<ll build>.24p (the same build + these bytes);
+#  2. libavd paces one picture per vsync. vcavsrv never sets libavd's "video out mode" (AVD_SetVideoOutModeSelect,
+#     which apl_bdv sets for discs), so on a 24 Hz output libavd showed every picture for 2 vsyncs and dropped every
+#     other one (12 pictures/s = the "slow motion"). vcavoutmode.so, LD_PRELOADed into ub820play and inherited by the
+#     vcavsrv it spawns, sets it after AVD_Start/AVD_Play. Measured: 24.0 pictures/s, 1 frame per 41.7 ms vsync.
+# UB820_24P=0 = off (stock vcavsrv, 59.94 Hz with 3:2 for these films, as before).
+V24=0; case "$FPS" in 23.98|23.976|24) [ "${UB820_24P:-1}" != 0 ] && V24=1;; esac
+PLPRE=""; [ "$V24" = 1 ] && [ -r $BIN/vcavoutmode.so ] && PLPRE="LD_PRELOAD=$BIN/vcavoutmode.so"
+[ "$V24" = 1 ] && [ -z "$PLPRE" ] && { V24=0; echo "ub820run: $BIN/vcavoutmode.so missing: no 24p output" >&2; }
 VBIN=""
 if [ "${USE_LL:-0}" = 1 ]; then VBIN=${UB820_LLBIN:-$BIN/vcavsrv.lossless}
-elif [ "${UB820_24P:-0}" = 1 ] && [ -x $BIN/vcavsrv.v24 ]; then VBIN=$BIN/vcavsrv.v24; fi   # 24p: opt-in (jerky on 4KOTT, 2026-11-29)
+elif [ "$V24" = 1 ] && [ -x "${UB820_V24BIN:-$BIN/vcavsrv.v24}" ]; then VBIN=${UB820_V24BIN:-$BIN/vcavsrv.v24}; fi
+# lossless mode: the ll builds lack the 24p bytes; vcavsrv.<ll build>.24p = the same build + the v24 bytes
+[ "$V24" = 1 ] && [ "${USE_LL:-0}" = 1 ] && { if [ -x "$VBIN.24p" ]; then VBIN=$VBIN.24p; else V24=0; PLPRE=""; fi; }
+[ "$V24" = 1 ] && [ -z "$VBIN" ] && { V24=0; PLPRE=""; }
+# the shim reaches vcavsrv only when ub820play spawns it: with a vcavsrv server already up, 24p would be 12 pictures/s
+[ "$V24" = 1 ] && [ -n "$(vcav_servers 2>/dev/null)" ] && { V24=0; PLPRE=""; VBIN=${VBIN%.24p}; [ "${USE_LL:-0}" = 1 ] || VBIN=""
+  echo "ub820run: a vcavsrv is already running: 24p off for this play (59.94 Hz)" >&2; }
+[ "$V24" = 1 ] && echo "ub820run: 24p output for ${FPS} fps (vcavsrv 24p report + libavd out mode)" >&2
+# ---- 24p output END ----
+[ "$M4HW" = 1 ] && VBIN=$BIN/vcavsrv.m4   # DivX agent: hardware MPEG-4 (stock + MPEG-4 patch; lossless is off for these plays)
 # always drop a leftover bind mount first (a killed run skips cleanup; it would keep the old build for every later play)
 # /usr/local/bin/vcavsrv is a link to /usr2/bin/vcavsrv: /proc/mounts shows the real path. -l: a vcavsrv still running
 # from an older session keeps its copy; new execs get whatever is mounted now.
@@ -329,6 +612,12 @@ echo "$INFO" | $BB sed -n 's/.*Duration: \([0-9]*\):\([0-9]*\):\([0-9.]*\),.*/\1
 # USB player switches the same way. The original value is restored at the final stop, kept across seek restarts.
 # UB820_60HZ=0 = leave the clock alone.
 TVS=""; case "$FPS" in 23.98|23.976|24|29.97|30|59.94|60) TVS=0;; 25|50) TVS=1;; esac
+# ---- seek-polish BEGIN: a film that goes out at 24p (V24=1) leaves the clock family alone. From a PAL home the NTSC
+# switch was one extra HDMI re-sync (+2 s sleep) before the 24p one: 4 re-syncs at the start of 2001, now 3
+# (findings/seek-polish.md). The family only matters if 24p fails (then 24-on-50 instead of 3:2 at 59.94).
+# UB820_24P_NTSC=1 = switch to NTSC for 24p films as before.
+[ "$V24" = 1 ] && [ "${UB820_24P_NTSC:-0}" = 0 ] && TVS=""
+# ---- seek-polish END ----
 if [ "${UB820_60HZ:-1}" != 0 ] && [ -n "$TVS" ] && [ -x $BIN/mocset ]; then
   CUR=$($BIN/mocset get 0x1b 2>/dev/null | $BB sed -n 's/.*0x1b=\(-\{0,1\}[0-9]*\).*/\1/p')
   if [ "$TVS" = 0 ] && [ ! -f /tmp/ub820run.tvs ] && [ -n "$CUR" ] && [ "$CUR" != 0 ]; then echo "$CUR" > /tmp/ub820run.tvs; fi
@@ -339,22 +628,106 @@ if [ "${UB820_60HZ:-1}" != 0 ] && [ -n "$TVS" ] && [ -x $BIN/mocset ]; then
   fi
   [ "$TVS" = 1 ] && $BB rm -f /tmp/ub820run.tvs
 fi
+# ---- front panel BEGIN: FIP shows PLAY / PAUSE + elapsed time like Panasonic's own player (findings/front-panel.md) ----
+# fipset watch = 1 Hz updater: reads /tmp/ub820play.status + /tmp/ub820run.base and sets an ADS "NONDS" fip string
+# (the same request ACE uses for "HOME"); hands the display back once the player is gone for 3 s and exits with this
+# script (or on SIGTERM). Pinned to CPU 2. One updater at a time. UB820_FIP=0 = off.
+if [ "${UB820_FIP:-1}" != 0 ] && [ -x $BIN/fipset ]; then
+  $BB pkill -f "fipset watch" 2>/dev/null
+  FR=""; [ -x $BIN/runlow ] && FR="$BIN/runlow -c 0x4"
+  $FR $BIN/fipset watch --pid $$ < /dev/null > /dev/null 2>&1 &
+fi
+# ---- front panel END ----
+# subtitle switching: start track (after ub820run.cur names this film; this shell owns the extractor)
+[ -r $BIN/ub820sub.sh ] && $BB sh $BIN/ub820sub.sh start "$SUBSEL" "${SS:-0}" 2>> /tmp/subovl.log
 start_keys                        # ub820keys: remote control on
+RS_ARMED=1                        # resume points: any stop from here on records the position (rs_save)
 while :; do
   echo "$BASE" > /tmp/ub820run.base
   start_subs                      # one overlay per player session: it exits/clears when this session's player is done
-  eval "$CMD" | $PL --codec $CODEC $MODE $APL ${UB820_PLAYOPT:-} -
+  # seek-polish: the in-session seek template (UB820_FASTSEEK=0 = off: seeks restart the whole session as before)
+  if [ "${UB820_FASTSEEK:-1}" != 0 ]; then
+    printf '%s\n%s\n%s\n%s\n' "$F" "$FFX -hide_banner -loglevel error -nostdin $NAS -ss @SS@ $RAWIN $DECOPT -i \"\$F\" -map 0:v:0 ${VOPTS:-$VOPT} $AOPT -f mpegts -mpegts_flags +resend_headers -streamid 0:4113 -pcr_period 20 -$SNAP" "$$" "aswitch=${UB820_ASWITCH:-reopen}" > /tmp/ub820run.seekcmd
+  fi
+  eval "$CMD" | $BB env $PLPRE $PL --codec $CODEC $MODE $APL ${UB820_PLAYOPT:-} -   # 24p agent: $PLPRE (24p output block)
   RC=$?; N=$((N+1))
+  # seek-polish: in-session seeks moved the film position: the base file is the truth now
+  $BB rm -f /tmp/ub820run.seekcmd; _b=$($BB cat /tmp/ub820run.base 2>/dev/null); [ -n "$_b" ] && BASE=$_b
+  _sp=$($BB cat /tmp/ub820run.seekpid 2>/dev/null); [ -n "$_sp" ] && kill "$_sp" 2>/dev/null; $BB rm -f /tmp/ub820run.seekpid
   stop_subs
   echo "ub820run: player exit $RC (session $N)" >&2
+  # --- DivX agent block: the hardware MPEG-4 start failed before the first picture (rc 8 stale AVD, 9 PLAY, 11 no
+  # picture) -> plain vcavsrv + the software MPEG-2 transcode from the same position (UB820_M4HW=0 skips hardware).
+  if [ "$M4HW" = 1 ] && [ "$N" = 1 ] && { [ "$RC" = 8 ] || [ "$RC" = 9 ] || [ "$RC" = 11 ]; } &&
+     ! $BB grep -q ' pos=[0-9.]*[1-9]' /tmp/ub820play.status 2>/dev/null; then
+    echo "ub820run: hardware MPEG-4 failed (rc $RC): falling back to the MPEG-2 transcode" >&2
+    M4HW=0; CODEC=mpeg2; VOPT=$M4SWVOPT; VOPTS=""; DECOPT=${DECOPT% $M4IN}; APL=${APL%% --size *}
+    FFX=$FF; [ -n "${UB820_NICE:-}" ] && FFX="$BB nice -n $UB820_NICE $FF"   # transcode: all cores, no pinning
+    while $BB grep -q " $VREAL " /proc/mounts; do $BB umount -l "$VREAL" 2>/dev/null || break; done; VBIN=""
+    $BB sed -i "2s/\$/ $(printf '\302\273') converted to MPEG-2/" /tmp/ub820run.info 2>/dev/null
+    CMD="$FFX -hide_banner -loglevel error -nostdin ${SSO} $RAWIN $DECOPT -i \"\$F\" -map 0:v:0 $VOPT $AOPT -f mpegts -mpegts_flags +resend_headers -streamid 0:4113 -pcr_period 20 -$SNAP"
+    continue
+  fi
+  # --- end DivX agent block ---
+  # seek-polish: rc 14 = an in-session seek failed after the old feed stopped: restart at the target (base file)
+  if [ "$RC" = 14 ] && [ "$N" -lt 50 ]; then
+    _p=$($BB sed -n 's/.* pos=\([0-9.]*\).*/\1/p' /tmp/ub820play.status)   # a halt after the new picture: from there
+    BASE=$($BB awk -v b="$BASE" -v p="${_p:-0}" 'BEGIN{printf "%.3f", b+p}')
+    echo "ub820run: in-session seek failed: restarting the session at ${BASE}s" >&2
+    _ap=$($BB sed -n 's/.* audio=\(0x[0-9a-f]*\)\/.*/\1/p' /tmp/ub820play.status)   # an audio switch by reopen: its track
+    _tl=$($BB awk -v p="$_ap" '$2 == p {print; exit}' /tmp/ub820run.tracks 2>/dev/null)
+    [ -n "$_tl" ] && { set -- $_tl; APL="--apid $2 --acodec $3$(echo "$APL" | $BB sed 's/^--apid [^ ]* --acodec [^ ]*//')"; AT=$1; }
+    CMD="$FFX -hide_banner -loglevel error -nostdin $NAS -ss $BASE $RAWIN $DECOPT -i \"\$F\" -map 0:v:0 ${VOPTS:-$VOPT} $AOPT -f mpegts -mpegts_flags +resend_headers -streamid 0:4113 -pcr_period 20 -$SNAP"
+    continue
+  fi
+  # ---- audio-fix BEGIN: rc 13 = an audio track switch failed and the switch back did too: never go home for that;
+  # restart at the position on the track the player names (status audio=PID/codec), like a session renewal
+  if [ "$RC" = 13 ] && [ "$N" -lt 50 ]; then
+    _ap=$($BB sed -n 's/.* audio=\(0x[0-9a-f]*\)\/.*/\1/p' /tmp/ub820play.status)
+    _tl=$($BB awk -v p="$_ap" '$2 == p {print; exit}' /tmp/ub820run.tracks 2>/dev/null)
+    if [ -n "$_tl" ]; then set -- $_tl; APL="--apid $2 --acodec $3$(echo "$APL" | $BB sed 's/^--apid [^ ]* --acodec [^ ]*//')"; AT=$1
+      $BB sed -i "2s/.*/$1/" /tmp/ub820run.cur 2>/dev/null
+      echo "ub820run: audio switch failed: restarting on audio track $1 ($_ap)" >&2; RC=12
+    else echo "ub820run: audio switch failed (rc 13), track ${_ap:-?} unknown: restarting on the start track" >&2; RC=12; fi
+  fi
+  # ---- audio-fix END ----
   [ "$RC" = 12 ] && [ "$N" -lt 50 ] || break
   POS=$($BB sed -n 's/.* pos=\([0-9.]*\).*/\1/p' /tmp/ub820play.status)
   [ -n "$POS" ] || break
   BASE=$($BB awk -v b="$BASE" -v p="$POS" 'BEGIN{printf "%.3f", b+p}')
   echo "ub820run: renewing session at ${BASE}s" >&2
-  CMD="$FFX -hide_banner -loglevel error -nostdin -ss $BASE $RAWIN $DECOPT -i \"\$F\" -map 0:v:0 ${VOPTS:-$VOPT} $AOPT -f mpegts -mpegts_flags +resend_headers -streamid 0:4113 -pcr_period 20 -$SNAP"
+  CMD="$FFX -hide_banner -loglevel error -nostdin $NAS -ss $BASE $RAWIN $DECOPT -i \"\$F\" -map 0:v:0 ${VOPTS:-$VOPT} $AOPT -f mpegts -mpegts_flags +resend_headers -streamid 0:4113 -pcr_period 20 -$SNAP"
   [ "$MODE" = --hd ] && [ -x $BIN/flipclear ] && $BIN/flipclear >/dev/null 2>&1
 done
+# ---- resume points + next episode BEGIN (part 2): record the position, then maybe chain to the next episode ----
+rs_save
+if [ "$RC" = 0 ] && [ "$RS_UI" = 1 ] && [ -s /tmp/ub820run.next ] && [ ! -f /tmp/ub820run.nohome ] &&
+   ! $BB grep -q 'reason=stop-command' /tmp/ub820play.status 2>/dev/null &&
+   $BB awk -v b="${BASE:-0}" -v d="$($BB cat /tmp/ub820run.dur 2>/dev/null)" '/ pos=/ { p = $0; sub(/.* pos=/, "", p); sub(/ .*/, "", p)
+     exit !(d > 0 && b + p >= 0.9 * d) } END { if (!NR) exit 1 }' /tmp/ub820play.status; then
+  NX=$($BB cat /tmp/ub820run.next); NN=${NX##*/}; NN=${NN%.*}; ANS=""
+  # short name for the overlay: trailing "(576p ...)" / "[...]" groups dropped, max 48 characters
+  NN=$(printf '%s' "$NN" | $BB sed 's/\( *[([][^][()]*[])]\)*$//' | $BB awk '{ if (length($0) > 48) $0 = substr($0, 1, 46) ".."; print }')
+  if [ -r "$NX" ]; then
+    echo "ub820run: end of file: next episode prompt (${UB820_NEXT_WAIT:-10} s): $NX" >&2
+    $BB rm -f /tmp/ub820run.answer; i=$((${UB820_NEXT_WAIT:-10} * 2))
+    printf 'Next: %s in %d s\nOK = play now, RETURN = stop\n' "$NN" $((i / 2)) > /tmp/ub820run.prompt
+    if [ -x $BIN/subovl ]; then SR=""; [ -x $BIN/runlow ] && SR="$BIN/runlow -c 0x4"
+      $SR $BIN/subovl --prompt /tmp/ub820run.prompt >> /tmp/subovl.log 2>&1 < /dev/null & PRPID=$!; fi
+    while [ $i -gt 0 ]; do
+      printf 'Next: %s in %d s\nOK = play now, RETURN = stop\n' "$NN" $(((i + 1) / 2)) > /tmp/ub820run.prompt.k && $BB mv -f /tmp/ub820run.prompt.k /tmp/ub820run.prompt
+      $BB sleep 0.5; ANS=$($BB cat /tmp/ub820run.answer 2>/dev/null); [ -n "$ANS" ] && break; i=$((i - 1))
+    done
+    $BB rm -f /tmp/ub820run.prompt /tmp/ub820run.answer; [ -n "$PRPID" ] && { kill "$PRPID" 2>/dev/null; wait "$PRPID" 2>/dev/null; PRPID=""; }
+    echo "ub820run: next episode prompt: ${ANS:-timeout}" >&2
+    if [ "$ANS" != stop ]; then   # play it: same audio track / subtitle choice; no home restore, clock kept (as a seek)
+      CA=$($BB sed -n 2p /tmp/ub820run.cur); CS=$($BB sed -n 3p /tmp/ub820run.cur)
+      KEEP_TVS=1; cleanup; trap - EXIT TERM INT HUP
+      exec $BB sh "$0" "$NX" "${CA:-0}" "" "${CS:-auto}"
+    fi
+  fi
+fi
+# ---- resume points + next episode END (part 2) ----
 # 4K sessions tear the home UI down (4KOTT use case); bring it back: AM "go home" (42004) + ACEMGR ONPLAY.
 stop_keys                         # ub820keys: remote control off before the home screen comes back
 # (skipped when the web remote / ub820keys restarts us at once for a seek: /tmp/ub820run.nohome)

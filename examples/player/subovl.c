@@ -5,12 +5,25 @@
  * Timing comes from ub820play's status file (pos, once a second) + the launcher's base file, interpolated
  * with CLOCK_MONOTONIC while playing, frozen while paused.
  *
- * Usage: subovl <file.srt|file.vtt> [--size PX] [--margin PX] [--status PATH] [--base-file PATH]
+ * Usage: subovl [<file.srt|file.vtt|file.bsub>] [--src-file PATH] [--size PX] [--margin PX] [--status PATH] [--base-file PATH]
  *               [--offset SEC] [--font PATH] [--font-index N] [--width PCT] [--outline PX] [--shadow PX]
  *               [--color 0xRRGGBB] [--no-kern] [--verbose]
  *   HOST build only: --render-at SEC --out FILE.raw   (render the cue(s) active at SEC into a fake LOSD0, dump it)
  *                    --text "line1\nline2"            (render this text instead of an SRT cue)
  *
+ * 2026-11-29 (subtitle/audio switching):
+ *  - --src-file PATH: PATH holds the path of the current subtitle source (one line; empty = subtitles off). It is
+ *    re-read when it changes (ub820sub.sh rewrites it on every track switch), so the track changes without a restart.
+ *  - .bsub sources = bitmap subtitles (PGS / DVD) decoded by subdump: an append-only cache of palette + RLE events
+ *    (format in subdump.c), tailed like the growing SRT; events are scaled from their canvas to 1920x1080.
+ *  - /tmp/ub820osd.msg: a short message (track switch feedback) shown in the top slot for 4 s after it is written.
+ *  - info panel: audio line from the player's live audio PID, subtitle line from /tmp/ub820sub.state.
+ * 2026-11-29 (skip-time display, next-episode prompt; native-access/player/resume.md):
+ *  - /tmp/ub820osd.seek "target dur dir" (ub820keys at every seek press, media.cgi ?seek=): "» 1:07:33 / 2:28:49" with
+ *    the bar at the target, while it is < 6 s old and newer than this process. A new session (base > 1 s) shows it
+ *    from the start until its first picture (file < 30 s old); after that the position stays up 8 s (was 4).
+ *  - --prompt FILE: no player needed; shows FILE's text in the top slot while FILE exists (ub820run.sh rewrites the
+ *    next-episode countdown every 0.5 s), exits 1 s after it is removed (or on SIGTERM).
  * Safety rules (LOG.md 2026-11-26/27):
  *  - AVIO_UP_Open is refcounted, max 7, and leaks survive the process. So we never hold it: each plane check is
  *    one short Open -> Get -> (Set) -> Close window. Open != 0 -> no Get/Set at all. Signal handlers only set a flag.
@@ -85,6 +98,8 @@ static struct {
     int size, margin, width_pct, outline, shadow, kern; double offset; uint32_t color;
     double render_at; const char* out; const char* text;    /* HOST test */
     int osd;                                                 /* --osd: "Paused" in the top slot while paused */
+    const char* srcfile;                                     /* --src-file: file naming the current source */
+    const char* prompt;                                      /* --prompt: show this file's text (no player) */
 } O;
 static char g_osd[1536];       /* top-slot OSD text ("" = none): pause / seek position / info panel */
 static float g_bar = -1;        /* progress bar under the OSD text, 0..1 (< 0 = none) */
@@ -199,8 +214,10 @@ static int parse_subs(const char* buf, cue** out){
     *out = c; return n;
 }
 /* (re)load when size or mtime changed. Returns 1 if reloaded. Missing/empty file is not an error (extractor still starting). */
+static int g_is_bsub;
 static int load_subs(int force){
     struct stat st;
+    if(!O.srt || !O.srt[0] || g_is_bsub) return 0;          /* subtitles off / bitmap source (bsub_poll) */
     if(stat(O.srt, &st) < 0){ if(g_srt_size != -2){ lg("subtitle file %s not there (yet)", O.srt); g_srt_size = -2; } return 0; }
     if(!force && st.st_size == g_srt_size && st.st_mtim.tv_sec == g_srt_mtime.tv_sec && st.st_mtim.tv_nsec == g_srt_mtime.tv_nsec) return 0;
     size_t len; char* b = slurp(O.srt, &len, &st); if(!b) return 0;
@@ -363,6 +380,14 @@ static int wrap(const gl* G, int a, int b, float maxw, line* L, int nl){
     return nl;
 }
 
+/* sentinels: up to 6 fully opaque coloured pixels (glyph cores), used to detect that someone cleared LOSD0 */
+static void tile_sentinels(tile* T){
+    int bw = T->w, bh = T->h; T->nsent = 0;
+    for(int r = 1; r <= 3 && T->nsent < 6; r++){ int y = bh * r / 4;
+        for(int x = 0; x < bw && T->nsent < 6; x++){ uint32_t v = T->px[y * bw + x];
+            if((v >> 24) == 255 && (v & 0xFFFFFF) && (T->nsent == 0 || T->nsent % 2 == 1 || x > bw / 2)){
+                T->sidx[T->nsent] = (T->y + y) * FBW + T->x + x; T->sval[T->nsent] = v; T->nsent++; x += bw / 3; } } }
+}
 /* render text into a new tile (pixels 0xAARRGGBB, white fill + black outline/shadow). Returns 0 if nothing to draw. */
 static int compose(const char* text, int top, tile* T){
     memset(T, 0, sizeof *T);
@@ -432,11 +457,7 @@ static int compose(const char* text, int top, tile* T){
     T->y = top ? O.margin : FBH - O.margin - bh;
     if(T->y < 0) T->y = 0;
     if(T->y + bh > FBH) T->y = FBH - bh;
-    /* sentinels: up to 6 fully opaque white-ish pixels (glyph cores), used to detect that someone cleared LOSD0 */
-    for(int r = 1; r <= 3 && T->nsent < 6; r++){ int y = bh * r / 4;
-        for(int x = 0; x < bw && T->nsent < 6; x++){ uint32_t v = T->px[y * bw + x];
-            if((v >> 24) == 255 && (v & 0xFFFFFF) && (T->nsent == 0 || T->nsent % 2 == 1 || x > bw / 2)){
-                T->sidx[T->nsent] = (T->y + y) * FBW + T->x + x; T->sval[T->nsent] = v; T->nsent++; x += bw / 3; } } }
+    tile_sentinels(T);
     return 1;
 }
 
@@ -460,6 +481,11 @@ static int fb_map(void){
 #endif
 }
 static void fb_clear_all(void){ for(long i = 0; i < (long)FBW * FBH; i++) g_fb[i] = 0; }
+/* seek-polish 2026-11-29: background of the OSD plane. 0 = transparent (video shows); 0xFF000000 = opaque black while
+ * the player loads (the warm-up session's picture and the restart must not be seen). Tiles are then composited onto
+ * black (alpha 255) so no translucent pixel lets the video through. */
+static uint32_t g_bg;
+static void fb_fill(uint32_t v){ for(long i = 0; i < (long)FBW * FBH; i++) g_fb[i] = v; }
 
 typedef struct { tile cur; int shown; uint32_t key; } slot;     /* 0 = bottom, 1 = top */
 static slot g_slot[2];
@@ -467,6 +493,11 @@ static uint32_t g_row[FBW];
 
 /* replace the slot's old box with the new tile in one pass: rows of union(old, new); pixels outside new = 0 */
 static void slot_show(slot* s, tile* nt){
+    if(nt && g_bg){                                   /* opaque background: pre-composite the tile onto it (black) */
+        for(long i = 0; i < (long)nt->w * nt->h; i++){ uint32_t v = nt->px[i], a = v >> 24;
+            if(a == 255) continue;
+            uint32_t r = ((v >> 16) & 255) * a / 255, g = ((v >> 8) & 255) * a / 255, b = (v & 255) * a / 255;
+            nt->px[i] = 0xFF000000u | (r << 16) | (g << 8) | b; } }
     int ox0 = s->shown ? s->cur.x : 0, oy0 = s->shown ? s->cur.y : 0, ox1 = s->shown ? s->cur.x + s->cur.w : 0, oy1 = s->shown ? s->cur.y + s->cur.h : 0;
     int nx0 = nt ? nt->x : 0, ny0 = nt ? nt->y : 0, nx1 = nt ? nt->x + nt->w : 0, ny1 = nt ? nt->y + nt->h : 0;
     int ux0, uy0, ux1, uy1;
@@ -483,7 +514,7 @@ static void slot_show(slot* s, tile* nt){
         /* rows only touched by the new tile need only its own span */
         int a = inold ? ux0 : nx0, b = inold ? ux1 : nx1; if(a < 0) a = 0; if(b > FBW) b = FBW;
         if(!inold){ a = nx0 > ux0 ? nx0 : ux0; b = nx1 < ux1 ? nx1 : ux1; }
-        for(int x = a; x < b; x++) g_row[x - ux0] = 0;
+        for(int x = a; x < b; x++) g_row[x - ux0] = g_bg;
         if(inrow){ int xa = nx0 > a ? nx0 : a, xb = nx1 < b ? nx1 : b;
             if(xb > xa) memcpy(g_row + (xa - ux0), nt->px + (size_t)(y - ny0) * (size_t)nt->w + (size_t)(xa - nx0), sizeof(uint32_t) * (size_t)(xb - xa)); }
         memcpy((void*)(g_fb + (size_t)y * FBW + (size_t)a), g_row + (a - ux0), sizeof(uint32_t) * (size_t)(b - a));
@@ -501,6 +532,172 @@ static void slot_redraw(slot* s){
     if(!s->shown) return;
     for(int y = 0; y < s->cur.h; y++)
         memcpy((void*)(g_fb + (size_t)(s->cur.y + y) * FBW + (size_t)s->cur.x), s->cur.px + (size_t)y * (size_t)s->cur.w, sizeof(uint32_t) * (size_t)s->cur.w);
+}
+
+/* ---------------------------------------------------------------------------------------------------- */
+/* bitmap subtitles: BSUB cache written by subdump (PGS / DVD subtitles; format in subdump.c)             */
+typedef struct { double t0, t1; long long off; uint32_t len; int nr; } bev;
+static bev* g_bev; static int g_nbev, g_capbev;
+static long long g_bparsed; static int g_bfd = -1; static ino_t g_bino; static int g_bbad;
+static unsigned g_bgen;                   /* bumped on every re-index: slot keys of the old file never match */
+static void bsub_reset(void){ g_bgen++; if(g_bfd >= 0) close(g_bfd); g_bfd = -1; free(g_bev); g_bev = 0; g_nbev = g_capbev = 0; g_bparsed = 0; g_bbad = 0; }
+static int is_bsub_path(const char* p){ size_t l = p ? strlen(p) : 0; return l > 5 && !strcmp(p + l - 5, ".bsub"); }
+/* index the complete events appended since the last call. Returns 1 if new events were added. */
+static int bsub_poll(void){
+    struct stat st;
+    if(g_bfd >= 0 && (stat(O.srt, &st) < 0 || st.st_ino != g_bino)) bsub_reset();       /* replaced / removed */
+    if(g_bfd < 0){
+        g_bfd = open(O.srt, O_RDONLY | O_CLOEXEC); if(g_bfd < 0) return 0;
+        char h[16]; if(pread(g_bfd, h, 16, 0) != 16){ close(g_bfd); g_bfd = -1; return 0; }        /* header not written yet */
+        if(memcmp(h, "UBBSUB1", 8)){ if(!g_bbad) lg("%s: not a BSUB file", O.srt); g_bbad = 1; close(g_bfd); g_bfd = -1; return 0; }
+        fstat(g_bfd, &st); g_bino = st.st_ino; g_bparsed = 16; lg("bitmap subtitles: %s", O.srt);
+    }
+    if(fstat(g_bfd, &st) < 0) return 0;
+    if(st.st_size < g_bparsed){ bsub_reset(); return 0; }                                    /* truncated: start over */
+    int added = 0;
+    while(!g_bbad && g_bparsed + 32 <= st.st_size){
+        unsigned char h[32]; if(pread(g_bfd, h, 32, (off_t)g_bparsed) != 32) break;
+        uint32_t mg, len; uint16_t nr; double t0, t1; memcpy(&mg, h, 4); memcpy(&len, h + 4, 4); memcpy(&t0, h + 8, 8); memcpy(&t1, h + 16, 8); memcpy(&nr, h + 28, 2);
+        if(mg != 0x56455355u || len < 32 || len > (64u << 20)){ lg("%s: bad event at offset %lld: stopped reading", O.srt, g_bparsed); g_bbad = 1; break; }
+        if(g_bparsed + len > st.st_size) break;                                              /* still being written */
+        if(g_nbev == g_capbev){ int c = g_capbev ? g_capbev * 2 : 512; bev* n = realloc(g_bev, sizeof(bev) * (size_t)c); if(!n) break; g_bev = n; g_capbev = c; }
+        int i = g_nbev;                                                                      /* keep sorted by t0 */
+        while(i > 0 && g_bev[i-1].t0 > t0){ g_bev[i] = g_bev[i-1]; i--; }
+        g_bev[i].t0 = t0; g_bev[i].t1 = t1; g_bev[i].off = g_bparsed; g_bev[i].len = len; g_bev[i].nr = nr; g_nbev++;
+        g_bparsed += len; added = 1;
+    }
+    if(added) LV("bitmap subtitles: %d events indexed (%lld bytes)", g_nbev, g_bparsed);
+    return added;
+}
+/* the event on screen at t: the last one starting at or before t, until its end / the next event (-1 = none) */
+static int bsub_active(double t){
+    if(t < 0 || !g_nbev) return -1;
+    int lo = 0, hi = g_nbev - 1, i = -1;
+    while(lo <= hi){ int m = (lo + hi) / 2; if(g_bev[m].t0 <= t){ i = m; lo = m + 1; } else hi = m - 1; }
+    if(i < 0 || !g_bev[i].nr) return -1;
+    double e = g_bev[i].t1 >= 0 ? g_bev[i].t1 : 1e18;
+    if(i + 1 < g_nbev){ if(g_bev[i+1].t0 < e) e = g_bev[i+1].t0; }
+    else if(g_bev[i].t1 < 0) e = g_bev[i].t0 + 10;          /* open end and nothing after it yet: cap */
+    return t < e ? i : -1;
+}
+/* per-axis resampling taps: dest pixel d (absolute) <- source pixels of a rect at origin o, length n, scale s */
+typedef struct { int first, cnt; } tapr;
+static int taps_build(int d0, int d1, int o, int n, double s, tapr** R, int** I, int** W){
+    int nd = d1 - d0; if(nd <= 0) return -1;
+    int per = s >= 1 ? 2 : (int)ceil(1.0 / s) + 2;
+    *R = malloc(sizeof(tapr) * (size_t)nd); *I = malloc(sizeof(int) * (size_t)nd * (size_t)per); *W = malloc(sizeof(int) * (size_t)nd * (size_t)per);
+    if(!*R || !*I || !*W) return -1;
+    int k = 0;
+    for(int d = d0; d < d1; d++){
+        tapr* r = &(*R)[d - d0]; r->first = k; r->cnt = 0;
+        if(s >= 1){                                                   /* bilinear */
+            double u = (d + 0.5) / s - 0.5 - o; int i0 = (int)floor(u); int f = (int)lround((u - i0) * 256);
+            if(i0 >= 0 && i0 < n && 256 - f > 0){ (*I)[k] = i0; (*W)[k] = 256 - f; k++; r->cnt++; }
+            if(i0 + 1 >= 0 && i0 + 1 < n && f > 0){ (*I)[k] = i0 + 1; (*W)[k] = f; k++; r->cnt++; }
+        } else {                                                      /* box: source pixel centres inside [d, d+1) / s */
+            double a = d / s - o, b = (d + 1) / s - o; int i0 = (int)ceil(a - 0.5), i1 = (int)ceil(b - 0.5);
+            if(i1 <= i0) i1 = i0 + 1;
+            int c = i1 - i0, w0 = 256 / c, rem = 256 - w0 * c;
+            for(int i = i0; i < i1 && r->cnt < per; i++){ int w = w0 + (i - i0 < rem); if(i >= 0 && i < n){ (*I)[k] = i; (*W)[k] = w; k++; r->cnt++; } }
+        }
+    }
+    return 0;
+}
+/* build the tile for event ev (scaled to the 1920x1080 plane). Returns 0 if nothing to draw. */
+static int bsub_tile(int ev, tile* T){
+    memset(T, 0, sizeof *T);
+    const bev* E = &g_bev[ev]; unsigned char* b = malloc(E->len); if(!b) return 0;
+    if(pread(g_bfd, b, E->len, (off_t)E->off) != (ssize_t)E->len){ free(b); return 0; }
+    uint16_t cw, ch, nr; memcpy(&cw, b + 24, 2); memcpy(&ch, b + 26, 2); memcpy(&nr, b + 28, 2);
+    /* pass 1: rect headers -> canvas guess + union box on the plane */
+    typedef struct { int x, y, w, h, np; uint32_t rl; const uint32_t* pal; const unsigned char* rle; } rct;
+    rct R[16]; int n = 0; size_t p = 32; int maxx = 0, maxy = 0;     /* event header: 32 bytes */
+    for(int i = 0; i < nr && n < 16; i++){
+        if(p + 16 > E->len) break;
+        uint16_t h6[6]; memcpy(h6, b + p, 12); uint32_t rl; memcpy(&rl, b + p + 12, 4); p += 16;
+        rct* r = &R[n]; r->x = h6[0]; r->y = h6[1]; r->w = h6[2]; r->h = h6[3]; r->np = h6[4]; r->rl = rl;
+        if(p + 4 * (size_t)r->np + rl > E->len) break;
+        r->pal = (const uint32_t*)(b + p); p += 4 * (size_t)r->np; r->rle = b + p; p += rl; while(p & 3) p++;
+        if(r->w > 0 && r->h > 0){ if(r->x + r->w > maxx) maxx = r->x + r->w; if(r->y + r->h > maxy) maxy = r->y + r->h; n++; }
+    }
+    if(!n){ free(b); return 0; }
+    if(!cw || !ch || cw < maxx || ch < maxy){                         /* no / wrong canvas: guess DVD or HD */
+        if(maxx <= 720 && maxy <= 576){ cw = 720; ch = maxy > 480 ? 576 : 480; } else if(maxx <= 1920 && maxy <= 1080){ cw = 1920; ch = 1080; } else { cw = 3840; ch = 2160; } }
+    double sx = (double)FBW / cw, sy = (double)FBH / ch;
+    int ux0 = FBW, uy0 = FBH, ux1 = 0, uy1 = 0; int bx[16][4];
+    for(int i = 0; i < n; i++){
+        int x0 = (int)floor(R[i].x * sx), y0 = (int)floor(R[i].y * sy), x1 = (int)ceil((R[i].x + R[i].w) * sx), y1 = (int)ceil((R[i].y + R[i].h) * sy);
+        if(x0 < 0) x0 = 0; if(y0 < 0) y0 = 0; if(x1 > FBW) x1 = FBW; if(y1 > FBH) y1 = FBH;
+        bx[i][0] = x0; bx[i][1] = y0; bx[i][2] = x1; bx[i][3] = y1;
+        if(x1 > x0 && y1 > y0){ if(x0 < ux0) ux0 = x0; if(y0 < uy0) uy0 = y0; if(x1 > ux1) ux1 = x1; if(y1 > uy1) uy1 = y1; }
+    }
+    if(ux1 <= ux0 || uy1 <= uy0){ free(b); return 0; }
+    T->x = ux0; T->y = uy0; T->w = ux1 - ux0; T->h = uy1 - uy0;
+    T->px = calloc((size_t)T->w * (size_t)T->h, sizeof(uint32_t)); if(!T->px){ free(b); return 0; }
+    int drawn = 0;
+    for(int i = 0; i < n; i++){
+        rct* r = &R[i]; int x0 = bx[i][0], y0 = bx[i][1], x1 = bx[i][2], y1 = bx[i][3]; if(x1 <= x0 || y1 <= y0) continue;
+        /* RLE -> premultiplied ARGB source */
+        uint32_t pm[256]; for(int c = 0; c < 256; c++){ uint32_t v = c < r->np ? r->pal[c] : 0; unsigned a = v >> 24;
+            pm[c] = (a << 24) | (((v >> 16 & 255) * a / 255) << 16) | (((v >> 8 & 255) * a / 255) << 8) | ((v & 255) * a / 255); }
+        uint32_t* src = malloc(sizeof(uint32_t) * (size_t)r->w * (size_t)r->h); if(!src) continue;
+        size_t q = 0; int ok = 1;
+        for(int y = 0; y < r->h && ok; y++){ uint32_t* row = src + (size_t)y * (size_t)r->w; int x = 0;
+            while(x < r->w){ if(q >= r->rl){ ok = 0; break; } unsigned c = r->rle[q++];
+                if(c < 128){ int l = (int)c + 1; if(q + (size_t)l > r->rl){ ok = 0; break; } for(int j = 0; j < l && x < r->w; j++) row[x++] = pm[r->rle[q + (size_t)j]]; q += (size_t)l; }
+                else { int l = (int)c - 126; if(q >= r->rl){ ok = 0; break; } uint32_t v = pm[r->rle[q++]]; for(int j = 0; j < l && x < r->w; j++) row[x++] = v; } } }
+        if(!ok){ LV("event %d: truncated RLE", ev); }
+        tapr *RX = 0, *RY = 0; int *IX = 0, *WX = 0, *IY = 0, *WY = 0;
+        if(taps_build(x0, x1, r->x, r->w, sx, &RX, &IX, &WX) == 0 && taps_build(y0, y1, r->y, r->h, sy, &RY, &IY, &WY) == 0){
+            int dw = x1 - x0, dh = y1 - y0;
+            uint16_t* mid = malloc(sizeof(uint16_t) * 4 * (size_t)dw * (size_t)r->h);    /* horizontal pass */
+            if(mid){
+                for(int y = 0; y < r->h; y++){ const uint32_t* row = src + (size_t)y * (size_t)r->w; uint16_t* o = mid + (size_t)y * (size_t)dw * 4;
+                    for(int d = 0; d < dw; d++){ unsigned A = 0, Rr = 0, G = 0, B = 0; const tapr* t = &RX[d];
+                        for(int k = 0; k < t->cnt; k++){ uint32_t v = row[IX[t->first + k]]; unsigned w = (unsigned)WX[t->first + k];
+                            A += (v >> 24) * w; Rr += (v >> 16 & 255) * w; G += (v >> 8 & 255) * w; B += (v & 255) * w; }
+                        o[4*d] = (uint16_t)(A > 65535 ? 65535 : A); o[4*d+1] = (uint16_t)(Rr > 65535 ? 65535 : Rr); o[4*d+2] = (uint16_t)(G > 65535 ? 65535 : G); o[4*d+3] = (uint16_t)(B > 65535 ? 65535 : B); } }
+                for(int dy = 0; dy < dh; dy++){ const tapr* t = &RY[dy]; uint32_t* out = T->px + (size_t)(y0 + dy - T->y) * (size_t)T->w + (size_t)(x0 - T->x);
+                    for(int d = 0; d < dw; d++){ unsigned long long A = 0, Rr = 0, G = 0, B = 0;
+                        for(int k = 0; k < t->cnt; k++){ const uint16_t* m = mid + ((size_t)IY[t->first + k] * (size_t)dw + (size_t)d) * 4; unsigned w = (unsigned)WY[t->first + k];
+                            A += (unsigned long long)m[0] * w; Rr += (unsigned long long)m[1] * w; G += (unsigned long long)m[2] * w; B += (unsigned long long)m[3] * w; }
+                        unsigned a = (unsigned)((A + 32768) >> 16); if(a > 255) a = 255; if(a < 2) continue;
+                        unsigned rr = (unsigned)((Rr + 32768) >> 16), gg = (unsigned)((G + 32768) >> 16), bb = (unsigned)((B + 32768) >> 16);
+                        rr = rr * 255 / a; gg = gg * 255 / a; bb = bb * 255 / a; if(rr > 255) rr = 255; if(gg > 255) gg = 255; if(bb > 255) bb = 255;
+                        if(a > (out[d] >> 24)){ out[d] = (a << 24) | (rr << 16) | (gg << 8) | bb; drawn = 1; } } }
+                free(mid);
+            }
+        }
+        free(RX); free(IX); free(WX); free(RY); free(IY); free(WY); free(src);
+    }
+    free(b);
+    if(!drawn){ free(T->px); T->px = 0; return 0; }
+    tile_sentinels(T);
+    return 1;
+}
+
+/* ---------------------------------------------------------------------------------------------------- */
+/* --src-file: follow the current subtitle source (ub820sub.sh rewrites it on a track switch)            */
+static char g_srcbuf[1024]; static struct timespec g_src_mtime; static off_t g_src_size = -1;
+static void slot_show(slot* s, tile* nt);
+static void source_set(const char* path){
+    if(path && O.srt && !strcmp(path, O.srt)) return;
+    free_cues(g_cues, g_ncues); g_cues = 0; g_ncues = 0; g_srt_size = -1; bsub_reset();
+    snprintf(g_srcbuf, sizeof g_srcbuf, "%s", path ? path : ""); O.srt = g_srcbuf;
+    g_is_bsub = is_bsub_path(g_srcbuf);
+    slot_show(&g_slot[0], 0); g_slot[0].key = 0;                  /* the old track's cue goes at once */
+    lg("subtitle source: %s", g_srcbuf[0] ? g_srcbuf : "(off)");
+    if(g_is_bsub) bsub_poll(); else load_subs(1);
+}
+static void source_poll(int force){
+    if(!O.srcfile) return;
+    struct stat st; if(stat(O.srcfile, &st) < 0){ g_src_size = -1; return; }       /* no pointer file: keep the source */
+    if(!force && st.st_size == g_src_size && st.st_mtim.tv_sec == g_src_mtime.tv_sec && st.st_mtim.tv_nsec == g_src_mtime.tv_nsec) return;
+    g_src_size = st.st_size; g_src_mtime = st.st_mtim;
+    char b[1024]; int fd = open(O.srcfile, O_RDONLY | O_CLOEXEC); if(fd < 0) return;
+    int n = (int)read(fd, b, sizeof b - 1); close(fd); if(n < 0) n = 0; b[n] = 0;
+    char* nl = strpbrk(b, "\r\n"); if(nl) *nl = 0;
+    source_set(b);
 }
 
 /* ---------------------------------------------------------------------------------------------------- */
@@ -563,7 +760,8 @@ static int plane_check(void){
     else if(gr == 0 && cur[0] == 1 && (cur[1] == GS_BUF_A || cur[1] == GS_BUF_B)){
         unsigned d[4] = { 1, LOSD0_BUS, 0, 0 };
         int sr = avSet(7, d, 1); g_repoints++;
-        lg("plane 7 was on gserver buffer 0x%08x: re-pointed to LOSD0 (Set_Addr=%d, #%ld)", cur[1], sr, g_repoints);
+        if(g_repoints <= 40 || g_repoints % 100 == 0)
+            lg("[%lld] plane 7 was on gserver buffer 0x%08x: re-pointed to LOSD0 (Set_Addr=%d, #%ld)", (long long)(realnow() * 1000) % 100000000LL, cur[1], sr, g_repoints);
         res = sr == 0;
     } else if(cur[1] != g_last_odd){
         lg("plane 7 in an unexpected state (Get=%d sel=%u addr=0x%08x): left alone", gr, cur[0], cur[1]);
@@ -577,7 +775,7 @@ static int plane_check(void){
 
 /* ---------------------------------------------------------------------------------------------------- */
 /* status file                                                                                          */
-typedef struct { int valid; char state[32]; int has_pos; double pos; double mtime; int rc; } pstatus;
+typedef struct { int valid; char state[32]; int has_pos; double pos; double mtime; int rc; int sync; } pstatus;
 static double g_t_start_real;
 static void read_status(pstatus* st){
     memset(st, 0, sizeof *st); st->rc = -999;
@@ -592,6 +790,7 @@ static void read_status(pstatus* st){
     p += 6; int k = 0; while(*p && *p != ' ' && *p != '\n' && k < 31) st->state[k++] = *p++; st->state[k] = 0;
     const char* q = strstr(b, " pos="); if(q){ char* e; double v = strtod(q + 5, &e); if(e != q + 5){ st->pos = v; st->has_pos = 1; } }
     q = strstr(b, " rc="); if(q && q[4] >= '0' && q[4] <= '9') st->rc = atoi(q + 4);
+    st->sync = strstr(b, " sync=1") != 0;                 /* player holds the first picture while HDMI re-syncs */
     st->valid = 1;
 }
 static double read_base(void){
@@ -612,11 +811,27 @@ static char* active_text(double t, int top, uint32_t* key){
     s[k] = 0; *key = fnv(s, 2166136261u) | 1; return s;
 }
 /* make the slots show what is active at t (t < 0: nothing) */
+static int box_hit(const tile* a, int x0, int y0, int x1, int y1){
+    return a->x < x1 && x0 < a->x + a->w && a->y < y1 && y0 < a->y + a->h; }
 static void update_slots(double t){
     for(int sl = 0; sl < 2; sl++){
+        slot* s = &g_slot[sl];
+        int ox0 = s->cur.x, oy0 = s->cur.y, ox1 = s->cur.x + s->cur.w, oy1 = s->cur.y + s->cur.h, was = s->shown;
+        if(sl == 0 && g_is_bsub){                                   /* bitmap subtitles: one event at a time */
+            int ev = bsub_active(t); uint32_t key = ev < 0 ? 0 : (((uint32_t)(ev + 1) * 2654435761u) ^ (g_bgen * 40503u)) | 1;
+            if(key != s->key){
+                tile nt; int ok = ev >= 0 && bsub_tile(ev, &nt);
+                if(ok) LV("t=%.3f bitmap event %d (%.3f..%.3f): %dx%d at %d,%d", t, ev, g_bev[ev].t0, g_bev[ev].t1, nt.w, nt.h, nt.x, nt.y);
+                else if(s->shown) LV("t=%.3f bitmap: clear", t);
+                slot_show(s, ok ? &nt : 0); if(ok) free(nt.px);
+                s->key = key;
+                slot* o = &g_slot[1];                               /* the union box was zeroed: repaint the OSD if it overlapped */
+                if(o->shown && ((was && box_hit(&o->cur, ox0, oy0, ox1, oy1)) || (s->shown && box_hit(&o->cur, s->cur.x, s->cur.y, s->cur.x + s->cur.w, s->cur.y + s->cur.h)))) slot_redraw(o);
+            }
+            continue;
+        }
         uint32_t key = 0; char* txt = t >= 0 ? active_text(t, sl, &key) : 0;
         if(sl == 1 && g_osd[0]){ free(txt); txt = strdup(g_osd); key = (fnv(g_osd, 2166136261u) ^ (uint32_t)(g_bar * 1000.f + 7.f)) | 1; }
-        slot* s = &g_slot[sl];
         if(key == s->key){ free(txt); continue; }
         if(txt){
             double c0 = mono(); tile nt; int ok = compose(txt, sl, &nt);
@@ -625,6 +840,8 @@ static void update_slots(double t){
             slot_show(s, ok ? &nt : 0); free(nt.px);
         } else { if(s->shown) LV("t=%.3f %s: clear", t, sl ? "top" : "bottom"); slot_show(s, 0); }
         s->key = key; free(txt);
+        slot* o = &g_slot[sl ^ 1];                                  /* overlapping boxes (top-positioned cue + OSD): repaint the other */
+        if(o->shown && ((was && box_hit(&o->cur, ox0, oy0, ox1, oy1)) || (s->shown && box_hit(&o->cur, s->cur.x, s->cur.y, s->cur.x + s->cur.w, s->cur.y + s->cur.h)))) slot_redraw(o);
     }
 }
 
@@ -639,10 +856,39 @@ static void hms(double t, char* o, size_t cap){
 #define INFO_FLAG "/tmp/ub820osd.info.on"
 #define INFO_SECS 20
 static int info_wanted(void){ struct stat sb; return stat(INFO_FLAG, &sb) == 0 && realnow() - (sb.st_mtim.tv_sec + sb.st_mtim.tv_nsec * 1e-9) < INFO_SECS; }
-/* build g_osd/g_bar. pos = film position (s, no subtitle offset), mode: 0 none, 1 paused, 2 playing */
-static void build_osd(double pos, int mode, int seek_flash){
+/* track-switch feedback (ub820keys / ub820sub.sh / media.cgi write it): shown for MSG_SECS after it was written */
+#define MSG_FILE "/tmp/ub820osd.msg"
+#define MSG_SECS 4
+static int msg_get(char* b, int cap){
+    struct stat sb; if(stat(MSG_FILE, &sb) != 0) return 0;
+    double age = realnow() - (sb.st_mtim.tv_sec + sb.st_mtim.tv_nsec * 1e-9); if(age > MSG_SECS || age < -2) return 0;
+    int n = rdsmall(MSG_FILE, b, cap); while(n && (b[n-1] == '\n' || b[n-1] == '\r')) b[--n] = 0; return n > 0; }
+/* seek target written at a seek press: pre = before this session's first picture (an older file is fine then) */
+#define SEEK_FILE "/tmp/ub820osd.seek"
+static int seek_get(int pre, double* tgt, double* dur, int* dir){
+    struct stat sb; if(stat(SEEK_FILE, &sb) != 0) return 0;
+    double mt = sb.st_mtim.tv_sec + sb.st_mtim.tv_nsec * 1e-9, age = realnow() - mt;
+    if(age < -2 || age > (pre ? 30 : 6) || (!pre && mt < g_t_start_real - 0.05)) return 0;
+    char b[96]; if(!rdsmall(SEEK_FILE, b, sizeof b)) return 0;
+    char* e; *tgt = strtod(b, &e); if(e == b) return 0; *dur = strtod(e, &e); *dir = (int)strtol(e, 0, 10); return 1; }
+static int seek_osd(int pre){
+    double tg, du; int dr; if(!seek_get(pre, &tg, &du, &dr)) return 0;
+    char ts[32], ds[32] = ""; hms(tg, ts, sizeof ts); if(du > 0){ hms(du, ds, sizeof ds); g_bar = (float)(tg / du); if(g_bar > 1) g_bar = 1; }
+    snprintf(g_osd, sizeof g_osd, "%s %s%s%s", dr < 0 ? "\302\253" : "\302\273", ts, du > 0 ? " / " : "", ds); return 1; }
+/* build g_osd/g_bar. pos = film position (s, no subtitle offset), mode: 0 none, 1 paused, 2 playing;
+ * pre = this session has not shown a picture yet (seek restart: the target is shown meanwhile) */
+static void build_osd(double pos, int mode, int seek_flash, int pre, int loading){
     g_osd[0] = 0; g_bar = -1;
-    if(!O.osd || mode == 0) return;
+    if(!O.osd) return;
+    if(mode == 0){ if(pre && seek_osd(1)) return;
+        /* seek-polish 2026-11-29: loading screen until this session's first picture (the start re-syncs HDMI a few
+         * times; the text says why the screen is busy). UB820_LOADING=0 = off. */
+        if(loading){ static int on = -1; if(on < 0){ const char* e = getenv("UB820_LOADING"); on = !e || atoi(e) != 0; }
+            if(on){ char info[700]; if(!rdsmall("/tmp/ub820run.info", info, sizeof info)) info[0] = 0;
+                char* nl = strchr(info, '\n'); if(nl) *nl = 0;
+                snprintf(g_osd, sizeof g_osd, "Loading...%s%s", info[0] ? "\n" : "", info); } }
+        return; }
+    if(seek_osd(0)) return;
     char dur_s[32] = "", b[64], tl[96]; double dur = 0;
     if(rdsmall("/tmp/ub820run.dur", b, sizeof b)) dur = strtod(b, 0);
     char ps[32]; hms(pos, ps, sizeof ps); if(dur > 0){ hms(dur, dur_s, sizeof dur_s); g_bar = (float)(pos / dur); }
@@ -651,6 +897,8 @@ static void build_osd(double pos, int mode, int seek_flash){
         char info[700], ai[2048], cur[256], aline[300] = "Audio: off";
         rdsmall("/tmp/ub820run.info", info, sizeof info); rdsmall("/tmp/ub820run.ainfo", ai, sizeof ai); rdsmall("/tmp/ub820run.cur", cur, sizeof cur);
         char* l2 = strchr(cur, '\n'); int trk = -1; if(l2 && l2[1] >= '0' && l2[1] <= '9') trk = atoi(l2 + 1);
+        { char ps[600]; const char* q; if(rdsmall(O.status, ps, sizeof ps) && (q = strstr(ps, " audio=0x"))){   /* the live track wins */
+            long pid = strtol(q + 7, 0, 16); if(pid >= 0x1100 && pid < 0x1110) trk = (int)(pid - 0x1100); } }
         for(char* p = ai; trk >= 0 && *p; ){ char* e = strchr(p, '\n'); if(e) *e = 0;
             if(atoi(p) == trk && strchr(p, '\t')){ snprintf(aline, sizeof aline, "%s", strchr(p, '\t') + 1); break; }
             if(!e) break; p = e + 1; }
@@ -669,19 +917,22 @@ static void build_osd(double pos, int mode, int seek_flash){
         /* info = title \n video \n subtitles: insert the audio line before the subtitle line */
         char* nl1 = strchr(info, '\n'); char* nl2 = nl1 ? strchr(nl1 + 1, '\n') : 0;
         if(nl2){ *nl2 = 0; char* subs = nl2 + 1; size_t sl = strlen(subs); while(sl && subs[sl-1] == '\n') subs[--sl] = 0;
+            char sst[300]; if(rdsmall("/tmp/ub820sub.state", sst, sizeof sst)){ char* e = strchr(sst, '\n'); if(e) *e = 0; if(sst[0]) subs = sst; }
             snprintf(g_osd, sizeof g_osd, "%s\n%s\n%s%s%s\n%s", info, aline, hl[0] ? hl : "", hl[0] ? "\n" : "", subs, tl); }
         else snprintf(g_osd, sizeof g_osd, "%s\n%s", aline, tl);
         return;
     }
-    if(mode == 1 || seek_flash) snprintf(g_osd, sizeof g_osd, "%s", tl);
+    char msg[400];
+    if(msg_get(msg, sizeof msg)){ if(mode == 1 || seek_flash) snprintf(g_osd, sizeof g_osd, "%s\n%s", msg, tl); else { snprintf(g_osd, sizeof g_osd, "%s", msg); g_bar = -1; } }
+    else if(mode == 1 || seek_flash) snprintf(g_osd, sizeof g_osd, "%s", tl);
     else g_bar = -1;
 }
 
 /* ---------------------------------------------------------------------------------------------------- */
 static void usage(void){
-    lw("usage: subovl <file.srt|.vtt> [--size PX] [--margin PX] [--status PATH] [--base-file PATH] [--offset SEC]\n"
+    lw("usage: subovl [<file.srt|.vtt|.bsub>] [--size PX] [--margin PX] [--status PATH] [--base-file PATH] [--offset SEC]\n"
        "              [--font PATH] [--font-index N] [--width PCT] [--outline PX] [--shadow PX] [--color 0xRRGGBB]\n"
-       "              [--no-kern] [--osd] [--verbose]\n"
+       "              [--no-kern] [--osd] [--src-file PATH] [--verbose]\n"
 #ifdef HOST
        "  HOST: --render-at SEC --out FILE.raw [--text \"a\\nb\"]   (SUBOVL_FAKEFB=file, SUBOVL_FAKE_FLIP=N)\n"
 #endif
@@ -707,6 +958,8 @@ int main(int argc, char** argv){
         else if(ARG("--render-at")) O.render_at = strtod(v, 0);
         else if(ARG("--out")) O.out = v;
         else if(ARG("--text")) O.text = v;
+        else if(ARG("--src-file")) O.srcfile = v;
+        else if(ARG("--prompt")) O.prompt = v;
         else if(!strcmp(a, "--no-kern")) O.kern = 0;
         else if(!strcmp(a, "--osd")) O.osd = 1;
         else if(!strcmp(a, "--verbose") || !strcmp(a, "-v")) g_verbose = 1;
@@ -715,7 +968,9 @@ int main(int argc, char** argv){
         else O.srt = a;
 #undef ARG
     }
-    if(!O.srt && !O.text){ usage(); return 1; }
+    if(!O.srt && !O.text && !O.srcfile && !O.prompt){ usage(); return 1; }
+    if(!O.srt) O.srt = "";
+    g_is_bsub = is_bsub_path(O.srt);
     if(O.size < 12) O.size = 12; if(O.size > 160) O.size = 160;
     if(O.width_pct < 20) O.width_pct = 20; if(O.width_pct > 100) O.width_pct = 100;
     if(O.margin < 0) O.margin = 0; if(O.margin > FBH / 2) O.margin = FBH / 2;
@@ -740,7 +995,10 @@ int main(int argc, char** argv){
             lg("rendered --text (%dx%d at %d,%d) in %.1f ms", g_slot[top].cur.w, g_slot[top].cur.h, g_slot[top].cur.x, g_slot[top].cur.y, (mono() - c0) * 1000);
             free(c);
         } else {
-            load_subs(1); double c0 = mono(); update_slots(O.render_at);
+            source_poll(1); if(g_is_bsub) bsub_poll(); else load_subs(1);
+            if(O.osd) build_osd(O.render_at, 2, 0, 0, 0);
+            if(O.prompt){ int n = rdsmall(O.prompt, g_osd, sizeof g_osd); while(n && g_osd[n-1] == '\n') g_osd[--n] = 0; g_bar = -1; }
+            double c0 = mono(); update_slots(O.render_at);
             lg("rendered cues active at %.3f in %.1f ms", O.render_at, (mono() - c0) * 1000);
         }
         if(O.out){ int fd = open(O.out, O_WRONLY | O_CREAT | O_TRUNC, 0644); if(fd < 0){ lg("open %s failed", O.out); return 3; }
@@ -755,9 +1013,24 @@ int main(int argc, char** argv){
     if(fb_map() < 0) return 2;
     if(avio_load() < 0) return 3;
     if(!gserver_alive()){ lg("gserver not running (standby?): nothing to overlay, exiting"); return 4; }
-    load_subs(1);
+    source_poll(1); if(g_is_bsub) bsub_poll(); else load_subs(1);
     fb_clear_all();
     int pc = plane_check();
+    if(O.prompt){   /* ---- next-episode prompt (2026-11-29): the file's text in the top slot, no player status ---- */
+        lg("prompt mode: %s, plane 7 %s", O.prompt, pc == 1 ? "-> LOSD0" : "left alone");
+        double next_pl = mono() + 1.0, gone = 0, tk = mono(); const char* wy = "signal";
+        while(!g_stop){
+            double now = mono();
+            if(now >= next_pl){ next_pl = now + 1.0; if(plane_check() < 0){ wy = "gserver gone"; break; } }
+            char b[sizeof g_osd]; int n = rdsmall(O.prompt, b, sizeof b); while(n && (b[n-1] == '\n' || b[n-1] == '\r')) b[--n] = 0;
+            if(n <= 0){ if(!gone) gone = now; if(now - gone > 1.0){ wy = "prompt removed"; break; } } else { gone = 0; memcpy(g_osd, b, (size_t)n + 1); }
+            g_bar = -1; uint32_t k1 = g_slot[1].key; update_slots(-1);
+            if(k1 == g_slot[1].key && !slot_intact(&g_slot[1])) slot_redraw(&g_slot[1]);
+            tk += 0.1; double d = tk - mono(); if(d < 0){ tk = mono(); d = 0; } sleep_s(d);
+        }
+        for(int sl = 0; sl < 2; sl++) slot_show(&g_slot[sl], 0);
+        fb_clear_all(); lg("prompt exit (%s): plane checks %ld, re-points %ld", wy, g_checks, g_repoints); return 0;
+    }
     lg("started: %s, size %d, margin %d, outline %d, shadow %d, offset %+.3f s, plane 7 %s", O.srt, O.size, O.margin, O.outline, O.shadow, O.offset,
        pc == 1 ? "-> LOSD0" : "left alone");
 
@@ -767,9 +1040,12 @@ int main(int argc, char** argv){
     double tick = mono();
     while(!g_stop){
         double now = mono();
-        if(now >= next_reload){ load_subs(0); next_reload = now + 1.0; if(g_slot[0].key || g_slot[1].key){ /* text may have changed */ } }
+        if(now >= next_reload){ source_poll(0); if(g_is_bsub) bsub_poll(); else load_subs(0); next_reload = now + 1.0; }
         if(now >= next_plane){
-            int r = plane_check(); next_plane = now + 1.0;
+            /* seek-polish: while the loading black is up, plane 7 is re-checked every tick (40 ms): launched from the
+             * admin view's Media Library, gserver keeps repainting and flipping plane 7 to its own buffers (5 re-points
+             * in one start, user TV test: the video showed through between the 1 s checks) */
+            int r = plane_check(); next_plane = now + (g_bg ? 0.008 : 1.0);   /* 10 ms while black: < 1 video frame */
             if(r < 0){ why = "gserver gone"; break; }
         }
         pstatus st; read_status(&st);
@@ -781,7 +1057,9 @@ int main(int argc, char** argv){
             playing = !strcmp(st.state, "playing") || !strcmp(st.state, "draining");
             paused = !strcmp(st.state, "playing-paused") || !strcmp(st.state, "draining-paused");
             show = (playing || paused) && st.has_pos;
-            if(show && (st.mtime != last_mtime) && (st.pos != last_pos || strcmp(st.state, last_state))){
+            /* audio switch: the player reports pos=0 until the decoder shows a new picture (~1 s): keep the old clock */
+            int resync = playing && st.pos < 0.05 && anchor_pos > 1.0 && !strcmp(st.state, last_state);
+            if(show && !resync && (st.mtime != last_mtime) && (st.pos != last_pos || strcmp(st.state, last_state))){
                 double age = realnow() - st.mtime; if(age < 0) age = 0; if(age > 0.5) age = 0.5;
                 anchor_pos = st.pos; anchor_t = now - (playing ? age : 0);
                 if(strcmp(st.state, last_state)) LV("state %s pos=%.3f", st.state, st.pos);
@@ -793,14 +1071,33 @@ int main(int argc, char** argv){
         if(show){
             double ex = (playing && anchor_pos > 0) ? now - anchor_t : 0; if(ex < 0) ex = 0; if(ex > 1.5) ex = 1.5;
             film = read_base() + anchor_pos + ex; t = film + O.offset;
-            if(!first_show){ first_show = now; seek_session = read_base() > 1.0; }
+            /* seek-polish: the session's first picture = the position moves (pos 0 until then) */
+            if(!first_show && !st.sync && (st.pos > 0.05 || paused)){ first_show = now; seek_session = read_base() > 1.0; }
         }
-        build_osd(film, !show ? 0 : paused ? 1 : 2, seek_session && first_show && now - first_show < 4.0);
+        /* seek-polish: the loading text stays UB820_LOADING_HOLD ms (2500) past the first picture: that picture usually
+         * comes with the HDMI switch to the film's mode, and the TV shows black while it re-syncs (user: "Loading..."
+         * went away before the picture was there, Oppenheimer). */
+        /* 2026-11-29 later: ub820play now holds the first picture until HDMI is stable ("sync=1" in its status), so
+         * the extra hold defaults to 0 */
+        static double hold = -1; if(hold < 0){ const char* e = getenv("UB820_LOADING_HOLD"); hold = (e ? atof(e) : 0) / 1000.0; if(hold < 0) hold = 0; }
+        int loading = !first_show || st.sync || (now - first_show < hold && !paused);
+        /* seek-polish: opaque black under "Loading..." for the whole load (user: the warm-up session's picture and
+         * the black restart gap were visible). Off again at the real session's first picture. UB820_LOADING_BLACK=0
+         * = text only (as before). Only with the OSD on and the player's own session (not the prompt mode). */
+        {   static int lb = -1; if(lb < 0){ const char* e = getenv("UB820_LOADING_BLACK"); lb = !e || atoi(e) != 0; }
+            int want = lb && O.osd && loading ? 1 : 0;
+            if(want != (g_bg != 0)){
+                double c0 = mono();
+                g_bg = want ? 0xFF000000u : 0; fb_fill(g_bg);
+                for(int sl = 0; sl < 2; sl++){ free(g_slot[sl].cur.px); memset(&g_slot[sl].cur, 0, sizeof g_slot[sl].cur); g_slot[sl].shown = 0; g_slot[sl].key = 0; }
+                lg("[%lld] loading screen: %s (%.0f ms)", (long long)(realnow() * 1000) % 100000000LL, want ? "opaque black on" : "off, video visible", (mono() - c0) * 1000);
+            } }
+        build_osd(film, !show || loading ? 0 : paused ? 1 : 2, seek_session && first_show && now - first_show < 8.0, !first_show && read_base() > 1.0, loading);
         uint32_t k0 = g_slot[0].key, k1 = g_slot[1].key;
         update_slots(t);
         if(k0 == g_slot[0].key && k1 == g_slot[1].key)
             for(int sl = 0; sl < 2; sl++) if(!slot_intact(&g_slot[sl])){ LV("LOSD0 was overwritten: redrawing the %s cue", sl ? "top" : "bottom"); slot_redraw(&g_slot[sl]); }
-        tick += 0.1; double d = tick - mono(); if(d < 0){ tick = mono(); d = 0; }
+        tick += g_bg ? 0.01 : 0.1; double d = tick - mono(); if(d < 0){ tick = mono(); d = 0; }
         sleep_s(d);
     }
     for(int sl = 0; sl < 2; sl++) slot_show(&g_slot[sl], 0);

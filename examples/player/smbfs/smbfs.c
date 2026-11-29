@@ -1,8 +1,10 @@
 // smbfs: read-only SMB2/3 share as a FUSE mount, for the UB820 (kernel CIFS is SMB1-only).
 // Speaks the /dev/fuse protocol directly (no libfuse); SMB via libsmb2 (sync API, single thread).
-//   smbfs [-c CONF] [-H HOST] SHARE MOUNTPOINT
-// CONF (default /conf/ub820media.conf): shell-style NAS_HOST= NAS_USER= NAS_PASS= lines. The password is
-// never logged or taken from the command line. Everything that would write returns EROFS.
+//   smbfs [-c CONF] [-n IDX] [-H HOST] SHARE MOUNTPOINT
+//   smbfs [-c CONF] [-n IDX] --list-shares        (2026-11-29: print the disk shares the account can see, one per line)
+// CONF (default /conf/ub820media.conf): shell-style lines. Server 1 = NAS_HOST= NAS_USER= NAS_PASS= (the original
+// single-server keys); server N >= 2 = NASN_HOST= NASN_USER= NASN_PASS= (-n N). The password is never logged or
+// taken from the command line. Everything that would write returns EROFS.
 // Build: see build.sh (zig cc -target arm-linux-gnueabihf.2.20, static libsmb2).
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -40,16 +42,20 @@ static void conf_val(char *dst, size_t cap, const char *v){
     if(n >= 2 && (v[0] == '"' || v[0] == '\'') && v[n-1] == v[0]){ v++; n -= 2; }
     if(n >= cap) n = cap - 1; memcpy(dst, v, n); dst[n] = 0;
 }
-static int conf_load(const char *path){
+static int conf_load(const char *path, int idx){
+    char pfx[16]; if(idx <= 1) snprintf(pfx, sizeof pfx, "NAS_"); else snprintf(pfx, sizeof pfx, "NAS%d_", idx);
+    size_t pl = strlen(pfx);
     int fd = open(path, O_RDONLY | O_CLOEXEC); if(fd < 0) return -1;      /* no stdio (see build notes) */
     static char all[8192]; ssize_t n = read(fd, all, sizeof all - 1); close(fd);
     if(n < 0) return -1; all[n] = 0;
     for(char *line = strtok(all, "\n"); line; line = strtok(0, "\n")){
         char *p = line; while(*p == ' ' || *p == '\t') p++;
         if(*p == '#') continue;
-        if(!strncmp(p, "NAS_HOST=", 9)) conf_val(C_host, sizeof C_host, p + 9);
-        else if(!strncmp(p, "NAS_USER=", 9)) conf_val(C_user, sizeof C_user, p + 9);
-        else if(!strncmp(p, "NAS_PASS=", 9)) conf_val(C_pass, sizeof C_pass, p + 9);
+        if(strncmp(p, pfx, pl)) continue;
+        p += pl;
+        if(!strncmp(p, "HOST=", 5)) conf_val(C_host, sizeof C_host, p + 5);
+        else if(!strncmp(p, "USER=", 5)) conf_val(C_user, sizeof C_user, p + 5);
+        else if(!strncmp(p, "PASS=", 5)) conf_val(C_pass, sizeof C_pass, p + 5);
     }
     return 0;
 }
@@ -251,6 +257,26 @@ static void handle(const uint8_t *req, size_t len){
     (void)len;
 }
 
+/* ---- --list-shares: IPC$ + srvsvc NetShareEnumAll (level 1); disk shares only, hidden/$ shares skipped ---- */
+#include <smb2/libsmb2-share-enum.h>
+#include <smb2/libsmb2-raw.h>
+static int list_shares(void){
+    struct smb2_context *c = smb2_init_context(); if(!c){ lg("no memory"); return 1; }
+    smb2_set_security_mode(c, SMB2_NEGOTIATE_SIGNING_ENABLED); smb2_set_version(c, SMB2_VERSION_ANY);
+    smb2_set_user(c, C_user); smb2_set_password(c, C_pass); smb2_set_timeout(c, 15);
+    if(smb2_connect_share(c, C_host, "IPC$", C_user) < 0){
+        lg("connect %s/IPC$ failed: %s", C_host, smb2_get_error(c)); smb2_destroy_context(c); return 1; }
+    struct smb2_share_enum_reply *rep = smb2_share_enum_sync(c, SMB2_SHARE_INFO_1);
+    if(!rep){ lg("share list from %s failed: %s", C_host, smb2_get_error(c)); smb2_destroy_context(c); return 1; }
+    for(uint32_t i = 0; i < rep->entries_read; i++){
+        const struct smb2_share_info_1 *e = &rep->share_info.info_1[i];
+        if(!e->netname || (e->type & 3) != SMB2_SHARE_TYPE_DISKTREE || (e->type & SMB2_SHARE_TYPE_HIDDEN)) continue;
+        size_t n = strlen(e->netname); if(!n || e->netname[n-1] == '$') continue;
+        char b[300]; int m = snprintf(b, sizeof b, "%s\n", e->netname); if(m > 0 && m < (int)sizeof b) (void)!write(1, b, m);
+    }
+    smb2_free_data(c, rep); smb2_disconnect_share(c); smb2_destroy_context(c); return 0;
+}
+
 static void on_segv(int sig, siginfo_t *si, void *uc){
     char b[128]; ucontext_t *c = uc;
     int n = snprintf(b, sizeof b, "smbfs: signal %d at pc=%#lx lr=%#lx addr=%p\n", sig,
@@ -258,21 +284,24 @@ static void on_segv(int sig, siginfo_t *si, void *uc){
     (void)!write(2, b, n); _exit(128 + sig);
 }
 int main(int argc, char **argv){
-    (void)!write(2, "smbfs: start\n", 13);
     { struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = on_segv; sa.sa_flags = SA_SIGINFO;
       sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGILL, &sa, 0); }
-    const char *conf = "/conf/ub820media.conf", *host = 0; int ai = 1;
+    const char *conf = "/conf/ub820media.conf", *host = 0; int ai = 1, idx = 1, lsmode = 0;
     while(ai < argc && argv[ai][0] == '-'){
         if(!strcmp(argv[ai], "-c") && ai + 1 < argc){ conf = argv[ai + 1]; ai += 2; }
+        else if(!strcmp(argv[ai], "-n") && ai + 1 < argc){ idx = atoi(argv[ai + 1]); ai += 2; if(idx < 1 || idx > 9){ lg("-n: 1..9"); return 2; } }
+        else if(!strcmp(argv[ai], "--list-shares")){ lsmode = 1; ai++; }
         else if(!strcmp(argv[ai], "-H") && ai + 1 < argc){ host = argv[ai + 1]; ai += 2; }
         else break;
     }
-    if(argc - ai != 2){ lg("usage: smbfs [-c CONF] [-H HOST] SHARE MOUNTPOINT"); return 2; }
-    g_share = argv[ai]; const char *mnt = argv[ai + 1];
-    if(conf_load(conf) < 0){ lg("cannot read %s", conf); return 1; }
+    if(argc - ai != (lsmode ? 0 : 2)){ lg("usage: smbfs [-c CONF] [-n IDX] [-H HOST] SHARE MOUNTPOINT | --list-shares"); return 2; }
+    if(conf_load(conf, idx) < 0){ lg("cannot read %s", conf); return 1; }
     if(host) snprintf(C_host, sizeof C_host, "%s", host);
-    if(!*C_host || !*C_user){ lg("%s: NAS_HOST/NAS_USER missing", conf); return 1; }
+    if(!*C_host || !*C_user){ lg("%s: server %d host/user missing", conf, idx); return 1; }
     signal(SIGPIPE, SIG_IGN);
+    if(lsmode) return list_shares();
+    (void)!write(2, "smbfs: start\n", 13);
+    g_share = argv[ai]; const char *mnt = argv[ai + 1];
     if(smb_up() < 0) return 1;                           /* fail fast, before mounting */
     node_get("");                                        /* nodeid 1 = share root */
     if(node_stat(1)){ lg("cannot stat share root"); return 1; }

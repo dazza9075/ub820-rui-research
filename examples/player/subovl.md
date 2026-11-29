@@ -6,9 +6,146 @@
 * It keeps UI plane 7 pointed at LOSD0, using the flipclear method.
 * It times the cues from `ub820play`'s status file.
 
-Status: built and host-tested only (2026-11-28). **Not yet run on the device.**
+Status: in daily use on the device since 2026-11-28 (4K route, "Paused" OSD, seek flash, PLAYBACK INFO panel).
+**2026-11-29: live track switching + bitmap subtitles (PGS / DVD)**, see the next section. The older sections below
+describe the original text-only design; where they disagree, the 2026-11-29 section wins.
 
-**Files** (all in `poc/`):
+## Subtitle key and loading screen (2026-11-29, later the same day)
+
+* **Subtitle key = POP-UP MENU (0x150).** The supplied remote has no SUBTITLE key. The launcher starts
+  `ub820keys --sub-key 0x150` and blocks that key from apl_mgr while our player runs (`UB820_SUBKEY=0x..` overrides
+  it). The "SUBTITLE key" below means this key; 0x34 was the first guess.
+* **Loading screen.** While the player's status has `sync=1` (the silent warm-up session, see
+  [`ub820play.md`](ub820play.md)) and until the real session's first *moving* picture, subovl shows "Loading..." and
+  the title:
+  * It fills the whole 1920x1080 LOSD0 buffer with opaque black (0xFF000000). The text tile is pre-composited onto
+    black, so no translucent pixel lets the video through. UI plane 7 sits above the video, so the warm-up picture
+    and the restart gap stay hidden.
+  * Plane 7 is re-checked every ~10 ms while the black is up (1 s otherwise). An on-TV page that keeps repainting
+    makes gserver point plane 7 back at its own buffers. The interval was 40 ms at first: all 14 re-points in one
+    start were caught. 10 ms is under one refresh, so most stray frames are never scanned out.
+  * At the first moving picture the buffer is cleared to transparent and the normal OSD comes back.
+  * It is a pixel fill, not an AV mute, so HDMI is not touched.
+  * Switches: `UB820_LOADING=0` (no loading text), `UB820_LOADING_BLACK=0` (text only, no black),
+    `UB820_LOADING_HOLD=ms` (keep the text past the first picture; default 0).
+
+## Track switching and bitmap subtitles (2026-11-29)
+
+```
+ remote subtitle key ─ ub820keys ─┐                        ┌─ /tmp/ub820sub.src  (path of the current source, "" = off)
+ web remote ?sub=ID ── media.cgi ─┼─ ub820sub.sh set ... ──┼─ /tmp/ub820sub.state (info-panel line)
+ ub820run.sh (start, stop) ───────┘   (one implementation)  ├─ /tmp/ub820osd.msg   (4 s OSD feedback)
+                                                            ├─ /tmp/ub820run.cur line 3 (choice survives seeks)
+                                                            └─ subdump (extractor, CPU 2, nice 10) -> /tmp/ub820sub/<film>.<N>.srt|.bsub
+ subovl --src-file /tmp/ub820sub.src  follows the pointer once a second; .bsub = bitmap cues, anything else = SRT/VTT
+```
+
+**Files** (new): `subdump.c` (+ `zlib/`, inflate only), `ub820sub.sh`; changed: `subovl.c`, `ub820keys.c`,
+`ub820run.sh` (subtitle block), `media.cgi` (`?sub=`, buttons, seek keeps the choice).
+
+### Track list and choice
+* `ub820run.sh` writes `/tmp/ub820run.subtracks`:
+  * embedded tracks we can draw: `N codec lang text|bitmap [title]` (`N` = ffmpeg `0:s:N`; text = subrip/ass/ssa/
+    mov_text/webvtt, bitmap = `dvd_subtitle` and `hdmv_pgs_subtitle`; DVB subtitles are not listed);
+  * sidecar files next to the media (`.srt .vtt .ass .ssa` whose name starts with the media name; if none, up to 3
+    subtitle files of the folder): `xK ext label file PATH`.
+* Arg 4 of `ub820run.sh` (media.cgi passes `auto`, or `/tmp/ub820run.cur` line 3 on a seek): `none`, `N`, `xK`, a path,
+  or `auto` = same-name `.srt/.vtt` sidecar, else the first English text track, else the first text track. Bitmap tracks
+  are never chosen automatically (switch to them with the key / web remote).
+* The cycle order is off → embedded 1..n → sidecars → off. Labels: language name from the ISO 639-2 code + the track
+  title when it is short (≤ 30 chars; longer ones are release names), e.g. `Subtitles: English (5/17)`; the info panel
+  adds the kind: `· DVD bitmap`, `· Blu-ray PGS`, `· SRT text`, `· external srt`.
+
+### ub820sub.sh
+`start SEL POS` (ub820run.sh, before the first session; owner = the ub820run.sh pid) · `set SEL|next|prev` (key/web) ·
+`stop` (ub820run.sh cleanup) · `list`. A `set` writes the choice, the info line and the OSD message at once and clears
+the old track from the screen; the new track is applied 0.7 s later if no newer press came (cycling through 25 tracks
+starts one extractor, not 25). Serialised with `flock /tmp/ub820sub.lock`.
+
+Applying a track:
+* sidecar `.srt/.vtt`: pointer = that file (subovl reads it directly);
+* embedded track or `.ass` sidecar: `subdump` into `/tmp/ub820sub/<md5(file|size)>.<N>.srt|.bsub`. The cache of the
+  current film is kept (other films' are deleted): a cache whose `.meta` says it covers the position is reused
+  (`done=1`) or resumed with `--append` from its `upto`; otherwise a fresh extraction starts 10 s before the position.
+
+### subdump (`subdump.c`, static musl, linked against the device FFmpeg's own `install/lib/*.a`)
+* Opens the file, seeks to `--from`, demuxes, decodes the one subtitle stream with libavcodec (pgssub, dvdsub, subrip,
+  ass, movtext, webvtt are in the build) and appends: text → SRT (ASS fields stripped to the text, override tags kept;
+  invalid UTF-8 taken as Latin-1), bitmap → BSUB.
+* Timestamps: film time = packet time − container `start_time` (same clock as `ub820run.base` + `pos`; m2ts files start
+  at 600 s / 11.65 s). PGS events have no end (`UINT32_MAX`): an event lasts until the next one; an empty display set
+  (0 rects) is written as a clear event. DVD events use the SPU stop time, else the packet duration, else the next event.
+* **zlib**: the device FFmpeg has no zlib, so MKV tracks with zlib ContentEncoding (the DVD subtitle tracks of many MKV
+  rips, e.g. *2001*) come through compressed ("Unsupported encoding type"). subdump inflates packets and codec private
+  data (the idx palette) that start with a valid zlib header and inflate cleanly (zlib 1.3.1 sources, inflate only).
+* **Pacing**: ≤ `--burst` (3) × real time and ≤ `--lead` (90) s ahead of the playhead (status `pos` + `ub820run.base`);
+  it stops reading while paused once 90 s ahead. Measured unpaced on the NAS (Wi-Fi): ~22 MB/s (*2001* 9×, 1080p
+  rips 100×+ real time), so the pacing, not the network, sets its load. Pinned to CPU 2 with nice 10 (`runlow -c 0x4 -n 10`).
+* `OUT.meta`: `from= upto= done= kind= codec= w= h=`, rewritten about once a second.
+* **Size cap**: Blu-ray PGS costs ~12 KB per cue (*Oppenheimer*: 1500 events = 18 MB for 37 min). Above `--capmb` (16)
+  the BSUB is compacted to the cues from 60 s before the playhead on (written to `OUT.new`, renamed over `OUT`;
+  subovl re-indexes on the inode change). Hard stop at `--maxmb` (64).
+* Exits on SIGTERM, at EOF (`done=1`), or when the owner pid (ub820run.sh) is gone.
+
+### BSUB format (written by subdump, read by subovl)
+File header `"UBBSUB1\0"`, u32 version 1, u32 0. Then events, each a 32-byte header `u32 0x56455355, u32 len,
+f64 t0, f64 t1 (<0 = open), u16 canvas_w, canvas_h, nrects, flags` followed by `nrects` × `{u16 x,y,w,h,npal,0;
+u32 rlelen; u32 pal[npal] (0xAARRGGBB); rle}` (padded to 4). RLE per row: `c < 128` → `c+1` literal indices,
+`c ≥ 128` → next byte repeated `c−126` times. One `write()` per event, so a reader sees whole events or a short tail.
+
+### subovl changes
+* `--src-file PATH`: the source is whatever path PATH holds; re-read when it changes (size/mtime), checked once a second.
+  On a change the bottom cue is cleared at once. The positional file argument is now optional.
+* `.bsub` sources: an index (t0, t1, offset) of the complete events is kept and extended once a second (a growing file
+  is tailed; a smaller file or a new inode = start over). The event on screen at t is the last one starting at or before
+  t, until its own end or the next event (an open last event is capped at 10 s).
+* Scaling from the event canvas to 1920x1080 (DVD 720x576/480 → 2.67 × 1.875/2.25, PGS 1920x1080 1:1, UHD PGS
+  3840x2160 → 0.5): premultiplied ARGB, separable bilinear for upscaling, box filter for downscaling. If the canvas is
+  missing/too small it is guessed from the rects (≤ 720x576 → DVD, ≤ 1920x1080 → HD, else UHD).
+* Slot overlap: a bitmap cue can sit at the top (PGS often places signs/top lines there) and slot_show zeroes its
+  union box; the other slot is repainted whenever the boxes intersect (keeps "Paused", the panel and messages intact).
+* OSD message: `/tmp/ub820osd.msg` is shown in the top slot for 4 s after it is written (with the time line under it
+  while paused / after a seek). Writers: ub820keys (AUDIO), ub820sub.sh (SUBTITLE, web), media.cgi (`?sw=`).
+* Skip-time display (2026-11-29, see [`docs/NATIVE-PLAYER-POLISH.md`](../../docs/NATIVE-PLAYER-POLISH.md)): `/tmp/ub820osd.seek` = `target dur dir`, written by ub820keys
+  at every seek press (and by media.cgi `?seek=`), shows `» 1:07:33 / 2:28:49` with the bar at the target while it is
+  < 6 s old and newer than this overlay. A new session with base > 1 s shows it from its start until the first picture
+  (file < 30 s old); after a seek / resume start the position then stays up **8 s** (was 4).
+* `--prompt FILE` (2026-11-29): player-less mode for the launcher's next-episode countdown. Shows FILE's text in the top
+  slot while FILE exists (re-read every 100 ms), keeps plane 7 on LOSD0, exits 1 s after FILE is removed or on SIGTERM.
+  Host test: `subovl.host --prompt FILE --render-at 0 --out x.raw`.
+* Info panel: the audio line follows the player's live audio PID (`audio=0x110N` → track N), the subtitle line is
+  `/tmp/ub820sub.state` when present.
+* Host test: write synthetic BSUB events (format below) and run `subovl.host x.bsub --render-at T --out x.raw`.
+* Clock hold: after an audio switch ub820play reports `pos=0` until the decoder shows a picture again (up to ~6 s);
+  subovl keeps its extrapolated clock meanwhile (cues and the time line do not jump back to the session start).
+
+### Verified on the device (2026-11-29; LOSD0 read back through /dev/exmem, logs)
+* Alive (DVD subs 720x576, 14 tracks + 3 sidecar SRTs): start on track 4 (eng): cue drawn 1035x147 at (445,753),
+  times match the extract (318.88-322.48 shown at t=318.92, cleared at 322.54). SUBTITLE key (keyinj 0x34) → ub820keys
+  → `Subtitles: Track 6 (6/17)` OSD in the top slot, new extraction from the position. Three quick presses → one
+  extractor (track 9, `Subtitles: Hungarian (9/17)`). Sidecar Danish SRT (900 cues, read directly). Back to track 4
+  → cache resumed. Info panel: `Subtitles: Danish (15/17) · external srt` + `Audio 1/1 (eng): AAC stereo …`. Stop: no
+  subdump / subovl left, cache kept.
+* 2001 (zlib-compressed DVD subs 1920x1080 in a 22.6 GB 4K HEVC MKV): inflated, drawn with the idx palette
+  (grey + black outline), from 1890 s; extractor 9× real time unpaced; stall measurement 0 dips / 28 s with subtitles,
+  0 / 26 s without (`UB820_ELLOG` + `elan2.py`).
+* Oppenheimer PGS 1080p, played live from 600 s with track 0: cues shown at their extract times (601.606 → shown at
+  601.617, 604.234 → 604.281; left-aligned cues at 190,817/901). PAUSE with a cue on screen: "Paused 10:14 / 3:00:22" +
+  bar at the top and the cue at the bottom both intact. RIGHT (remote seek +30 s through ub820keys → media.cgi): the run
+  restarted with arg 4 = 0 (choice kept) and the seek flash "10:50 / 3:00:22" showed.
+* Compaction: scratch extract with `--capmb 1` during that play: "compacted: 1423008 -> 310580 bytes, cues from 553.1 s",
+  then appended on; the final file (105 events, 1.2 MB) parses end to end and renders. A BSUB renamed over the one a
+  running subovl.host shows is re-indexed and the cue redrawn from the new file (slot key includes a file generation).
+* Leon (15 SRT tracks) via the web remote: `auto` → English; `?sub=next` → `English - SDH (2/15)`; `?seek=30` restarted
+  with arg 4 = 1 (choice kept) and resumed the extract (meta from=590 upto=754); `?sub=none`; `?stop=1` clean + home.
+* CPU: subdump on CPU 2 at nice 10; `top` during a 2001 burst: 46 % idle, 19 % iowait; normal play ~85-93 % idle.
+
+### To check on the TV (cannot be read back here)
+1. DVD/PGS cue sharpness and colours (upscaled DVD bitmaps are bilinear: slightly soft); position inside the picture.
+2. The 4 s OSD message and the info panel after switching; no flicker of the "Paused" label when a cue appears.
+3. A PGS film with top-positioned signs (overlap repaint) - none found on the NAS yet.
+
+**Files:**
 
 | file | what |
 |---|---|

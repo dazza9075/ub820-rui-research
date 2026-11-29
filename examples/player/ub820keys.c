@@ -18,9 +18,16 @@
  *   STOP, RETURN, EXIT, HOME     -> "stop" (ub820run.sh then runs homerestore = home screen back)
  *   RIGHT / LEFT                 -> seek +30 / -30 s
  *   SKIP>>| , FF(CUE), SEARCH>>  -> seek +5 min;  |<<SKIP, REW, SEARCH<< -> seek -5 min
- *   AUDIO                        -> next audio track from /tmp/ub820run.tracks ("audio <pid> <codec>")
+ *   AUDIO                        -> next audio track from /tmp/ub820run.tracks ("audio <pid> <codec>"); presses within
+ *                                   --adebounce ms (600) add up, the OSD shows the chosen track at once (/tmp/ub820osd.msg)
+ *   SUBTITLE                     -> next subtitle track (off -> 1 -> 2 ... -> off): /tmp/ub820sub.sh set next (2026-11-29)
  *   Seeks are debounced (presses within --debounce ms add up), then run detached exactly like the web remote:
- *   QUERY_STRING=seek=<delta> /tmp/mediaweb/cgi-bin/media (stops this session, restarts ub820run.sh there).
+ *   QUERY_STRING=seekto=<target> /tmp/mediaweb/cgi-bin/media (stops this session, restarts ub820run.sh there).
+ *   2026-11-29 skip-time display: the target (film position at the first press + the presses so far, clamped like
+ *   media.cgi to [0, duration - 10 s]) goes to /tmp/ub820osd.seek at every press, so subovl shows "» 1:07:33 / 2:28:49"
+ *   at once; the absolute target is what is sent, so the TV shows where the film will restart. Net 0 = no restart.
+ *   2026-11-29 next-episode prompt: while /tmp/ub820run.prompt exists (ub820run.sh counts down after a film's end, no
+ *   player running), OK / PLAY / PAUSE answer "ok" and STOP / RETURN / EXIT / HOME "stop" in /tmp/ub820run.answer.
  *
  * BLOCKING (2026-11-28 PM): the IR PLAY key also reaches AM's own handler (apl_medm: "insert media" dialog,
  * which then tore down our video). The perf breakpoint cannot change that: the router reads [r0+0xe4] a few
@@ -73,6 +80,7 @@ static const unsigned char AM_CHK[8] = { 0xd0, 0xf8, 0xe0, 0x10, 0xcc, 0x1e, 0x0
 #define NPG          2                        /* ring buffer data pages per event */
 #define MAXEV        32
 
+#define SUB_KEY 0x34u                  /* SUBTITLE (cCMD_RC_SUB_TITLE); see remote-keys.md */
 #define CTL     "/tmp/ub820play.ctl"
 #define STATUS  "/tmp/ub820play.status"
 #define TRACKS  "/tmp/ub820run.tracks"
@@ -91,7 +99,7 @@ static void wts(void){
 static long now_ms(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000L + t.tv_nsec / 1000000; }
 
 /* ---------------------------------------------------------------- key table (AM key codes, verified by LAN injection) */
-enum { A_NONE, A_TOGGLE, A_PAUSE, A_RESUME, A_STOP, A_SEEK_S, A_SEEK_B, A_AUDIO, A_INFO };
+enum { A_NONE, A_TOGGLE, A_PAUSE, A_RESUME, A_STOP, A_SEEK_S, A_SEEK_B, A_AUDIO, A_INFO, A_SUB };
 struct key { unsigned code; const char* name; int act; int dir; };
 static const struct key KEYS[] = {
     { 0x06,    "PAUSE",       A_TOGGLE, 0 }, { 0x0a, "PLAY", A_RESUME, 0 }, { 0x82, "OK", A_TOGGLE, 0 },
@@ -108,12 +116,16 @@ static const struct key KEYS[] = {
     { 0x8001c, "SEARCH_REV1", A_SEEK_B, -1 }, { 0x8001d, "SEARCH_REV2", A_SEEK_B, -1 }, { 0x8001e, "SEARCH_REV3", A_SEEK_B, -1 },
     { 0x8001f, "SEARCH_REV4", A_SEEK_B, -1 }, { 0x80020, "SEARCH_REV5", A_SEEK_B, -1 },
     { 0x33,    "AUDIO",       A_AUDIO,  0 }, { 0x125, "PLAYBACK_INFO", A_INFO, 0 },
+    { SUB_KEY, "SUBTITLE",    A_SUB,    0 },     /* code replaceable with --sub-key (key_find) */
     /* logged only */
     { 0x85, "UP", A_NONE, 0 }, { 0x86, "DOWN", A_NONE, 0 }, { 0x80, "MENU", A_NONE, 0 }, { 0x9b, "TITLE", A_NONE, 0 },
     { 0x150, "POPUP_MENU", A_NONE, 0 }, { 0x140, "BLUE?", A_NONE, 0 }, { 0x141, "RED", A_NONE, 0 },
     { 0x142, "GREEN?", A_NONE, 0 }, { 0x143, "YELLOW?", A_NONE, 0 },
 };
+static unsigned g_subkey = SUB_KEY;
 static const struct key* key_find(unsigned code){
+    if(code == g_subkey){ for(unsigned i = 0; i < sizeof KEYS / sizeof KEYS[0]; i++) if(KEYS[i].act == A_SUB) return &KEYS[i]; }
+    if(code == SUB_KEY && g_subkey != SUB_KEY) return 0;
     for(unsigned i = 0; i < sizeof KEYS / sizeof KEYS[0]; i++) if(KEYS[i].code == code) return &KEYS[i];
     return 0;
 }
@@ -130,10 +142,12 @@ static long pgsz;
 
 /* ptrace blocking state */
 static int tr_on, o_block = 1; static pid_t guard_pid = -1;
-static unsigned BLK[8] = { 0x0a, 0x125 }; static int NBLK = 2;   /* PLAY, PLAYBACK INFO: ours only */
+static unsigned BLK[8] = { 0x0a, 0x125, SUB_KEY }; static int NBLK = 3;   /* PLAY, PLAYBACK INFO, SUBTITLE: ours only */
 static int pend; static unsigned pend_key, pend_type, pend_blk;
 
 static int seek_pending; static long seek_delta, seek_due_ms; static int seek_fired;
+static pid_t seek_child;   /* seek-polish: the media.cgi seek run; an in-session seek keeps this daemon, so keys come back when it ends */
+static double seek_from = -1, seek_to;          /* film position at the first press; current absolute target */
 static int paused_guess;
 
 /* ---------------------------------------------------------------- small file helpers */
@@ -155,6 +169,12 @@ static int find_pid(const char* name){
         int p = atoi(e->d_name); if(comm_is(p, name)){ found = p; break; } }
     closedir(d); return found;
 }
+
+/* forked helpers: the daemon blocks SIGCHLD (ppoll); a blocked mask survives exec. A shell started with SIGCHLD blocked
+ * never returns from `wait` (busybox ash sleeps in sigsuspend): after a remote seek the restarted ub820run.sh hung at
+ * its end for good and left its ub820keys running (holding the lock: the next play had no key daemon). 2026-11-29. */
+static void child_sigreset(void){ sigset_t e; sigemptyset(&e); sigprocmask(SIG_SETMASK, &e, 0);
+    signal(SIGCHLD, SIG_DFL); signal(SIGPIPE, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGINT, SIG_DFL); signal(SIGHUP, SIG_DFL); }
 
 /* ---------------------------------------------------------------- ub820play control */
 static int ctl_send(const char* line){
@@ -188,12 +208,31 @@ static void do_info(void){
         /* one read-only snapshot of mocserver's HDMI output (video format/rate, audio coding/channels/bitstream)
          * for the panel's "HDMI out" line (subovl parses /tmp/ub820osd.hdmi). Detached; LD_LIBRARY_PATH is inherited. */
         pid_t p = fork();
-        if(p == 0){ setsid();
+        if(p == 0){ child_sigreset(); setsid();
             char* av[] = { "/bin/busybox", "sh", "-c",
                 "/tmp/mocmon 0xef 0x9e 0x9f 0xa1 > /tmp/ub820osd.hdmi.new 2>/dev/null && /bin/busybox mv /tmp/ub820osd.hdmi.new /tmp/ub820osd.hdmi", 0 };
             execv(av[0], av); _exit(127); } }
     wts(); w(on ? "info panel off\n" : "info panel on\n");
 }
+/* ---------------------------------------------------------------- OSD feedback (subovl shows /tmp/ub820osd.msg for 4 s) */
+#define MSG "/tmp/ub820osd.msg"
+static void msg_write(const char* t){
+    int fd = open(MSG ".k", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if(fd < 0) return;
+    write(fd, t, strlen(t)); write(fd, "\n", 1); close(fd); rename(MSG ".k", MSG);
+}
+/* the ainfo line of track idx ("Audio 2/3 (eng): DTS-HD MA 5.1 ... >> bitstream") as the message */
+static void msg_audio(const char* idx){
+    char ai[2048]; char m[300] = "";
+    if(read_file("/tmp/ub820run.ainfo", ai, sizeof ai) > 0)
+        for(char* p = ai; *p; ){ char* e = strchr(p, '\n'); if(e) *e = 0; char* t = strchr(p, '\t');
+            if(t && (size_t)(t - p) == strlen(idx) && !strncmp(p, idx, strlen(idx))){ snprintf(m, sizeof m, "%s", t + 1); break; }
+            if(!e) break; p = e + 1; }
+    if(!m[0]) snprintf(m, sizeof m, "Audio track %d", atoi(idx) + 1);
+    msg_write(m);
+}
+static int o_adebounce = 600;
+static int aud_pending; static long aud_due_ms; static int aud_target = -1;
+static void audio_fire(void);
 static void do_audio(void){
     char tr[1024], st[512];
     if(read_file(TRACKS, tr, sizeof tr) <= 0){ wts(); w("no audio track list\n"); return; }
@@ -201,17 +240,46 @@ static void do_audio(void){
     /* lines: idx pid codec name lang */
     char* lines[8]; int nl = 0; char* s = tr;
     while(*s && nl < 8){ lines[nl++] = s; char* e = strchr(s, '\n'); if(!e) break; *e = 0; s = e + 1; }
-    if(nl < 2){ wts(); w(nl ? "only one audio track\n" : "no audio tracks\n"); return; }
+    if(nl < 2){ wts(); w(nl ? "only one audio track\n" : "no audio tracks\n"); if(nl) msg_audio("0"); return; }
     int ci = -1;
     for(int i = 0; i < nl; i++){ char* p = strchr(lines[i], ' '); if(p && strtoul(p + 1, 0, 0) == cur){ ci = i; break; } }
+    if(aud_pending && aud_target >= 0 && aud_target < nl) ci = aud_target;      /* presses add up */
     int ni = (ci + 1) % nl;
+    char idx[16]; { char* p = lines[ni]; int k = 0; while(*p == ' ') p++; while(*p && *p != ' ' && k < 15) idx[k++] = *p++; idx[k] = 0; }
+    wts(); w("audio track -> "); w(idx); w(" ("); w(lines[ni]); w(")"); w(o_adebounce > 0 ? ", pending\n" : "\n");
+    msg_audio(idx);
+    aud_target = ni; aud_pending = 1; aud_due_ms = now_ms() + o_adebounce;
+    if(o_adebounce <= 0) audio_fire();
+}
+/* send the pending track switch (unless it is the track already playing) */
+static void audio_fire(void){
+    aud_pending = 0;
+    char tr[1024], st[512];
+    if(read_file(TRACKS, tr, sizeof tr) <= 0) return;
+    unsigned cur = 0; if(status_get(st, sizeof st) > 0){ char* a = strstr(st, "audio="); if(a) cur = strtoul(a + 6, 0, 0); }
+    char* lines[8]; int nl = 0; char* s = tr;
+    while(*s && nl < 8){ lines[nl++] = s; char* e = strchr(s, '\n'); if(!e) break; *e = 0; s = e + 1; }
+    if(aud_target < 0 || aud_target >= nl) return;
     char idx[16], pid[16], codec[16];
-    { char* p = lines[ni]; int k = 0; char* f[3] = { idx, pid, codec };
+    { char* p = lines[aud_target]; int k = 0; char* f[3] = { idx, pid, codec };
       for(int j = 0; j < 3; j++){ while(*p == ' ') p++; k = 0; while(*p && *p != ' ' && k < 15) f[j][k++] = *p++; f[j][k] = 0; } }
     if(!pid[0] || !codec[0]){ wts(); w("bad track line\n"); return; }
+    if(strtoul(pid, 0, 0) == cur){ wts(); w("audio: already on track "); w(idx); w("\n"); return; }
     char cmd[64] = "audio "; strcat(cmd, pid); strcat(cmd, " "); strcat(cmd, codec);
-    wts(); w("audio track "); wd(ci); w(" -> "); w(idx); w(" ("); w(lines[ni]); w(")\n");
-    if(ctl_send(cmd) == 0){
+    /* seek-polish 2026-11-29: the launcher decides how to switch (in-session reopen at the current position by default,
+     * else the old ctl "audio"): ub820run.sh --aswitch PID CODEC, detached. Without the launcher script: ctl as before. */
+    int sent = -1;
+    if(access("/tmp/ub820run.sh", R_OK) == 0){
+        pid_t p = fork();
+        if(p == 0){ child_sigreset(); setsid();
+            int dn = open("/dev/null", O_RDWR); if(dn >= 0){ dup2(dn, 0); dup2(dn, 1); }
+            char* envp[] = { "PATH=/sbin:/bin:/usr/sbin:/usr/bin",
+                "LD_LIBRARY_PATH=/usr_root/lib:/lib:/usr/lib:/usr/X11R6/lib:/usr/dtvrec/lib:/usr/local/lib", 0 };
+            char* av[] = { "/bin/busybox", "sh", "/tmp/ub820run.sh", "--aswitch", pid, codec, 0 };
+            execve(av[0], av, envp); _exit(127); }
+        if(p > 0){ sent = 0; wts(); w("aswitch <- "); w(pid); w(" "); w(codec); w("\n"); }
+    }
+    if(sent == 0 || ctl_send(cmd) == 0){
         /* keep the new track across seeks: ub820run.cur line 2 = audio track index (read by media.cgi ?seek=) */
         char cu[1024]; int n = read_file(CUR, cu, sizeof cu);
         char* l1 = n > 0 ? strchr(cu, '\n') : 0; char* l2 = l1 ? strchr(l1 + 1, '\n') : 0;
@@ -220,16 +288,60 @@ static void do_audio(void){
             if(fd >= 0){ write(fd, out, strlen(out)); close(fd); rename(tmp, CUR); } }
     }
 }
+/* SUBTITLE: the shared switcher (debounces itself, writes the OSD message, keeps the choice for seeks) */
+#define SUBSH "/tmp/ub820sub.sh"
+static void do_sub(void){
+    if(access(SUBSH, R_OK) != 0){ wts(); w(SUBSH " missing\n"); msg_write("Subtitles: not available"); return; }
+    pid_t p = fork();
+    if(p == 0){ child_sigreset(); setsid();
+        int dn = open("/dev/null", O_RDWR); if(dn >= 0){ dup2(dn, 0); dup2(dn, 1); }
+        char* av[] = { "/bin/busybox", "sh", SUBSH, "set", "next", 0 };
+        char* envp[] = { "PATH=/sbin:/bin:/usr/sbin:/usr/bin", 0 };
+        execve(av[0], av, envp); _exit(127); }
+    wts(); w(p > 0 ? "subtitles: next\n" : "subtitles: fork failed\n");
+}
+/* ---------------------------------------------------------------- skip-time display + next-episode prompt (2026-11-29) */
+#define SEEKOSD "/tmp/ub820osd.seek"
+#define PROMPT  "/tmp/ub820run.prompt"
+#define ANSWER  "/tmp/ub820run.answer"
+static double num_file(const char* p){ char b[64]; return read_file(p, b, sizeof b) > 0 ? strtod(b, 0) : 0; }
+static void file_put(const char* p, const char* t){ char k[64]; snprintf(k, sizeof k, "%s.k", p);
+    int fd = open(k, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if(fd < 0) return;
+    write(fd, t, strlen(t)); close(fd); rename(k, p); }
+/* film position now: base + player pos (+ the time since the status was written while playing, max 1.5 s) */
+static double film_pos(void){
+    char st[512] = ""; double pos = 0; struct stat sb; const char* q;
+    if(status_get(st, sizeof st) > 0 && (q = strstr(st, " pos="))) pos = strtod(q + 5, 0);
+    if(is_playing(st) && !strstr(st, "-paused") && stat(STATUS, &sb) == 0){
+        struct timespec t; clock_gettime(CLOCK_REALTIME, &t);
+        double age = (t.tv_sec - sb.st_mtim.tv_sec) + (t.tv_nsec - sb.st_mtim.tv_nsec) * 1e-9;
+        if(age > 0) pos += age > 1.5 ? 1.5 : age; }
+    return num_file("/tmp/ub820run.base") + pos;
+}
+static void seek_show(void){
+    double dur = num_file("/tmp/ub820run.dur"), x = seek_from + seek_delta;
+    if(dur > 0 && x > dur - 10) x = dur - 10; if(x < 0) x = 0;
+    seek_to = x; char b[64]; snprintf(b, sizeof b, "%.1f %.1f %d\n", x, dur, seek_delta < 0 ? -1 : 1); file_put(SEEKOSD, b);
+}
+static int prompt_key(const struct key* k){       /* 1 = handled (a prompt is up) */
+    struct stat sb; if(stat(PROMPT, &sb) != 0) return 0;
+    const char* a = k->act == A_STOP ? "stop" : (k->act == A_TOGGLE || k->act == A_RESUME || k->act == A_PAUSE) ? "ok" : 0;
+    wts(); w("next-episode prompt: "); w(a ? a : "key ignored"); w("\n");
+    if(a){ char b[8]; snprintf(b, sizeof b, "%s\n", a); file_put(ANSWER, b); }
+    return 1;
+}
 /* run the web remote's seek, detached: it stops this session (and so us) and restarts ub820run.sh */
 static void fire_seek(void){
     char st[512]; if(status_get(st, sizeof st) <= 0 || !is_playing(st)){ wts(); w("seek dropped: not playing\n"); seek_pending = 0; return; }
-    char q[32] = "QUERY_STRING=seek="; char t[16]; int i = 15; long v = seek_delta; t[i] = 0; int neg = v < 0; if(neg) v = -v;
+    char q[48] = "QUERY_STRING=seek="; char t[16]; int i = 15; long v = seek_delta; t[i] = 0; int neg = v < 0; if(neg) v = -v;
     do t[--i] = '0' + v % 10; while(v /= 10); if(neg) t[--i] = '-'; strcat(q, t + i);
-    wts(); w("seek "); w(t + i); w(" s\n");
+    if(seek_delta == 0){ wts(); w("seek: net 0 s, no restart\n"); unlink(SEEKOSD); seek_pending = 0; seek_from = -1; return; }
+    if(seek_from >= 0 && access(MEDIA, R_OK) == 0) snprintf(q, sizeof q, "QUERY_STRING=seekto=%.1f", seek_to);   /* the target shown */
+    wts(); w("seek "); w(t + i); w(" s ("); w(q + 13); w(")\n"); seek_from = -1;
     seek_pending = 0; seek_fired = 1;
     pid_t p = fork();
     if(p == 0){
-        signal(SIGCHLD, SIG_DFL); signal(SIGPIPE, SIG_DFL);           /* ignored dispositions survive exec */
+        child_sigreset();                                             /* ignored dispositions / blocked mask survive exec */
         setsid();
         int dn = open("/dev/null", O_RDWR); if(dn >= 0){ dup2(dn, 0); dup2(dn, 1); }
         char* envp[] = { q, "PATH=/sbin:/bin:/usr/sbin:/usr/bin",
@@ -242,12 +354,13 @@ static void fire_seek(void){
                 " NP=$($B awk -v b=\"${BS:-0}\" -v p=\"${POS:-0}\" -v d=\"$D\" 'BEGIN{x=b+p+d; if(x<0)x=0; printf \"%.1f\", x}');"
                 " [ -p /tmp/ub820play.ctl ] && echo stop > /tmp/ub820play.ctl;"
                 " for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do $B pgrep -f ub820run.sh >/dev/null || break; $B sleep 1; done;"
-                " $B setsid $B nohup $B sh /tmp/ub820run.sh \"$CF\" \"${CA:-0}\" \"$NP\" auto > /tmp/ub820run.log 2>&1 < /dev/null &", 0 };
+                " CS=$($B sed -n 3p /tmp/ub820run.cur);"
+                " $B setsid $B nohup $B sh /tmp/ub820run.sh \"$CF\" \"${CA:-0}\" \"$NP\" \"${CS:-auto}\" > /tmp/ub820run.log 2>&1 < /dev/null &", 0 };
             execve(av[0], av, envp);
         }
         _exit(127);
     }
-    if(p < 0){ wts(); w("fork failed\n"); seek_fired = 0; }
+    if(p < 0){ wts(); w("fork failed\n"); seek_fired = 0; } else seek_child = p;
 }
 
 static void on_key(unsigned code, unsigned type){
@@ -255,19 +368,22 @@ static void on_key(unsigned code, unsigned type){
     if(type != 1) return;                                  /* press only (2 release, 3 repeat, 4 long press) */
     wts(); w("key "); wx(code); w(" "); w(k ? k->name : "?"); w(o_learn ? " (learn)\n" : "\n");
     if(o_learn || !k || k->act == A_NONE) return;
+    if(prompt_key(k)) return;
     if(seek_fired){ wts(); w("seek in progress: ignored\n"); return; }
     switch(k->act){
     case A_TOGGLE: do_pause(-1); break;
     case A_PAUSE:  do_pause(1); break;
     case A_RESUME: do_pause(0); break;
-    case A_STOP:   seek_pending = 0; ctl_send("stop"); break;
+    case A_STOP:   seek_pending = 0; seek_from = -1; unlink(SEEKOSD); ctl_send("stop"); break;
     case A_AUDIO:  do_audio(); break;
     case A_INFO:   do_info(); break;
+    case A_SUB:    do_sub(); break;
     case A_SEEK_S: case A_SEEK_B:
-        if(!seek_pending){ seek_pending = 1; seek_delta = 0; }
+        if(!seek_pending){ seek_pending = 1; seek_delta = 0; seek_from = film_pos(); }
         seek_delta += k->dir * (k->act == A_SEEK_S ? o_seek : o_bigseek);
         seek_due_ms = now_ms() + o_debounce;
-        wts(); w("seek pending "); wd(seek_delta); w(" s\n");
+        seek_show();
+        wts(); w("seek pending "); wd(seek_delta); w(" s -> "); wd((long)seek_to); w(" s\n");
         break;
     }
 }
@@ -405,7 +521,7 @@ static int tr_attach(void){
     return 0;
 }
 
-static void usage(void){ w("usage: ub820keys [--learn] [--log FILE] [--seek S] [--bigseek S] [--debounce MS] [--no-ppid-watch] [--no-block] [--block 0xa,..]\n"); }
+static void usage(void){ w("usage: ub820keys [--learn] [--log FILE] [--seek S] [--bigseek S] [--debounce MS] [--adebounce MS] [--sub-key 0xNN] [--no-ppid-watch] [--no-block] [--block 0xa,..]\n"); }
 
 int main(int argc, char** argv){
     for(int i = 1; i < argc; i++){
@@ -417,6 +533,9 @@ int main(int argc, char** argv){
         else if(!strcmp(argv[i], "--seek") && i + 1 < argc) o_seek = atoi(argv[++i]);
         else if(!strcmp(argv[i], "--bigseek") && i + 1 < argc) o_bigseek = atoi(argv[++i]);
         else if(!strcmp(argv[i], "--debounce") && i + 1 < argc) o_debounce = atoi(argv[++i]);
+        else if(!strcmp(argv[i], "--adebounce") && i + 1 < argc) o_adebounce = atoi(argv[++i]);
+        else if(!strcmp(argv[i], "--sub-key") && i + 1 < argc){ unsigned c = strtoul(argv[++i], 0, 0); g_subkey = c;
+            for(int j = 0; j < NBLK; j++) if(BLK[j] == SUB_KEY) BLK[j] = c; }
         else if(!strcmp(argv[i], "--log") && i + 1 < argc){
             int fd = open(argv[++i], O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
             if(fd >= 0){ struct stat st; if(fstat(fd, &st) == 0 && st.st_size > 256 * 1024) ftruncate(fd, 0); dup2(fd, 2); close(fd); } }
@@ -461,6 +580,10 @@ int main(int argc, char** argv){
         }
         long t = now_ms();
         if(seek_pending && t >= seek_due_ms) fire_seek();
+        if(aud_pending && t >= aud_due_ms) audio_fire();
+        /* seek-polish: children are auto-reaped (SA_NOCLDWAIT): the seek run is over when its pid is gone */
+        if(seek_fired && seek_child > 0 && kill(seek_child, 0) < 0 && errno == ESRCH){
+            seek_fired = 0; seek_child = 0; wts(); w("seek done (in-session): keys active\n"); }
         if(t >= next_scan){
             next_scan = t + 2000;
             if(!comm_is(am_pid, "apl_mgr")){ wts(); w("apl_mgr gone: exit\n"); break; }

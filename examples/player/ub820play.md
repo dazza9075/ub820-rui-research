@@ -9,7 +9,8 @@
 
 Window and OSD handling (flipwin, the alpha hole) is **not** done by the player. That is the launcher's job.
 
-Source: `ub820play.c`. Background: `~/UB820-cfw/native-access/LOG.md` and `findings/vcav-*.md`.
+Source: `ub820play.c`. Background: [`docs/NATIVE-PLAYER.md`](../../docs/NATIVE-PLAYER.md) and
+[`docs/NATIVE-PLAYER-POLISH.md`](../../docs/NATIVE-PLAYER-POLISH.md) (in-session seek, warm-up start, 24p, guards).
 
 ## Build
 
@@ -57,6 +58,10 @@ ub820play [options] <file.ts | ->          (- = stdin)
 | `VMOC=0` | skip MOC routing: the decoder runs, but no picture is visible |
 | `VMOCHOMEOSD=0` | skip the home OSD preset in the restore |
 | `VPOOLCHK=0` | do not query the ACE memory pool (`/dev/fb6`) |
+| `UB820_LOGTS=1` | prefix each log line with `[wall ms % 1e8]`, the same clock as `mocpoll` |
+| `UB820_WARMUP=0`, `UB820_SYNCHOLD`, `UB820_SYNCEST`, `UB820_WARMMUTE=0` | warm-up start: off / HDMI-stable hold (5000 ms) / restart-to-picture estimate (1000 ms) / no video mute |
+| `UB820_ASWGUARD` | audio-switch guard window in s (45) |
+| `UB820_REOPEN_PREREAD` | read-ahead in MiB before PLAY after a `reopen` (4; capped at 1.5 s) |
 
 ## Launcher example
 
@@ -139,9 +144,25 @@ The player creates the FIFO with `mkfifo` (default `/tmp/ub820play.ctl`) and rem
 | `pause` | VIDEO_IOCCONTROL sub 4 (`do_pause_on` → `AVD_ControlMode`). Feeding and halt detection pause too. **Untested live on this path.** |
 | `resume` (or `play`) | VIDEO_IOCCONTROL sub 5 (`do_pause_off`) |
 | `status` | writes the status file immediately |
-| `audio <pid> [codec]` | Switches the audio track (A/V mode only; the codec comes from the PMT if omitted). The sequence is AUDIO STOP (TDAV filters off + AVD_Stop of **audio and video**), new AUDIO property, video unmute, AUDIO PLAY, video unmute. Feeding continues. Expect a picture freeze of up to one GOP plus an audio gap. Pacing then follows the wall clock until a new picture shows. Ignored in video-only mode, because A/V needs a restart. **Untested live.** |
+| `audio <pid> [codec]` | The old in-stream audio switch, kept for a switch while paused and as `UB820_ASWITCH=avd`. It switches the audio track (A/V mode only; the codec comes from the PMT if omitted). The sequence is AUDIO STOP (TDAV filters off + AVD_Stop of **audio and video**), new AUDIO property, video unmute, AUDIO PLAY, video unmute. Feeding continues. Expect a picture freeze of up to one GOP plus an audio gap. Pacing then follows the wall clock until a new picture shows. Ignored in video-only mode, because A/V needs a restart. **Live-tested 2026-11-29** (10 switches + bursts); a switch before the previous one's picture returned now keeps the pacing clock running (it used to restart at the frozen elapsed and stall the feed for good). Since 2026-11-29 the launcher switches tracks with `reopen` instead, because this in-stream restart can halt a long-GOP 4K HEVC decode about 10 s later. |
+| `reopen <fifo> <gen> [<apid> <acodec>]` | **In-session seek / audio switch** (2026-11-29). It stops the A/V decode, waits up to 1 s for in-flight transfers, resets the stream ring (0xd608) and sets the properties again. It then reads the new input from `<fifo>` (the launcher starts `ffmpeg -ss` into it), prebuffers 2 MB plus up to 4 MiB / 1.5 s (`UB820_REOPEN_PREREAD`), and sends AUDIO PLAY + STREAM PLAY. The vcavsrv session, MOC route and HDMI mode are kept. With a new `apid`/`acodec` it is an audio switch, with the guard below. The status reports `seek=<gen>:busy\|ok\|failed\|refused`. Refused in video-only mode. |
 
-Example: `echo pause > /tmp/ub820play.ctl`, `echo "audio 0x1101 eac3" > /tmp/ub820play.ctl`.
+Example: `echo pause > /tmp/ub820play.ctl`, `echo "audio 0x1101 eac3" > /tmp/ub820play.ctl`. The launcher drives
+`reopen` through `ub820run.sh --seek POS [PID CODEC]` / `--aswitch PID CODEC`. It writes the ctl FIFO with a 2 s cap,
+because a FIFO left behind by a killed player has no reader.
+
+**Audio-switch guard.** If the new track shows no picture within 13 s, or the decode halts (4 s frozen with data
+pending) within `UB820_ASWGUARD` (45 s), the player switches back to the previous track. It writes an OSD message
+(`/tmp/ub820osd.msg`) and repairs line 2 of `/tmp/ub820run.cur`. A second failure exits rc 13.
+
+**Warm-up start** (2026-11-29). When a launcher seek template exists (`/tmp/ub820run.seekcmd`) and the play has
+audio, the first session starts silent, with audio on the unused PID 0x1107 and `sync=1` in the status. A child
+process watches HDMI 0xef through shared memory, because a MOC RPC can block for seconds during a mode switch.
+Once HDMI has been stable for `UB820_SYNCHOLD` − `UB820_SYNCEST` ms (5000 − 1000), the player runs
+`ub820run.sh --seek base <pid> <codec>`, an in-session restart at the start position on the real track. The
+warm-up's video is muted right after its PLAY (`UB820_WARMMUTE=0` = off), and the restart unmutes it. If the restart
+has not happened within 15 s, the real track is switched in live. `UB820_WARMUP=0` or `UB820_SYNCHOLD=0` turns the
+warm-up off. In-session seeks and switches never warm up.
 
 ## Status file
 
@@ -162,6 +183,8 @@ state=playing pos=12.345 elapsed=13.745 bytes=46137080 in=48234220 writes=11/300
 | `lead` | PCR lead in seconds |
 | `audio` | `pid/codec` or `none` |
 | `rc` | exit code once `done`, else `-` |
+| `seek` | `<gen>:busy\|ok\|failed\|refused` for the last `reopen` |
+| `sync` | `1` while the warm-up / loading hold is on (subovl shows its opaque loading screen) |
 | `reason` | optional: `stop-command`, `signal`, `halt`, `no-picture`, `write-failed`, `audio-switch-failed`, `watchdog`, `crashed` |
 
 ## Exit codes
@@ -181,6 +204,8 @@ state=playing pos=12.345 elapsed=13.745 bytes=46137080 in=48234220 writes=11/300
 | 10 | VcAvWrite failed |
 | 11 | decoder halt / no picture |
 | 12 | session transfer budget used: input truncated (resume offset in the log) |
+| 13 | an audio switch failed and so did the switch back; the launcher restarts at the position on the track in the status |
+| 14 | an in-session `reopen` failed after the old feed stopped, or a halt within 30 s of a reopen; the launcher does a classic restart at the target |
 | 128+N | stopped by signal N |
 | 137 | killed by the watchdog |
 
@@ -188,5 +213,5 @@ state=playing pos=12.345 elapsed=13.745 bytes=46137080 in=48234220 writes=11/300
 
 * **4KOTT kills the home UI.** The restore brings back the pool and `ACEMGR Run`, but not the home's ADS resources; this is an open issue. A ≤ 1080p `--hd` run leaves the home intact. **Do not use the YouTube DIAL start/stop for recovery:** it leaves a SysV semaphore held and AVD in a bad state (LOG 2026-11-27 ~18:30).
 * **A vcavsrv crash while AVD is open needs a reboot.** It leaves stale SHMAVD/avccdd state behind. rc 8 at the health probe is the symptom.
-* **Seeking is not supported.** Restart the pipeline from an offset (`ffmpeg -ss`).
-* **Validation so far:** the player was only exercised on the host, against stub vcavsrv/MOC libraries. Tested: file and stdin input, a tiny file, garbage and mid-stream resync, SIGTERM, every FIFO command, the 290/300 limit, halt, the watchdog, kill -9 recovery and A/V track switching. The device run is pending.
+* **Seeking** is the `reopen` command (in-session). It lands on the keyframe before the target, so up to one GOP is repeated. The classic stop + `ffmpeg -ss` restart is kept as a fallback (`UB820_FASTSEEK=0` in the launcher).
+* **Validation so far:** the player was only exercised on the host, against stub vcavsrv/MOC libraries. Tested: file and stdin input, a tiny file, garbage and mid-stream resync, SIGTERM, every FIFO command, the 290/300 limit, halt, the watchdog, kill -9 recovery and A/V track switching. Since then it has run on the device daily (4K HDR, seeks, switches, warm-up start).

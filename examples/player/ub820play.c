@@ -39,6 +39,7 @@
 #include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 extern int rename(const char* oldpath, const char* newpath);   /* declared by hand: no <stdio.h> in this program */
 
 /* ======================================================================================================== */
@@ -58,6 +59,10 @@ enum {
     RC_WRITE   = 10,  /* VcAvWrite failed (vcavsrv died?) */
     RC_HALT    = 11,  /* decoder halted (elapsed frozen with data pending) or never started presenting */
     RC_LIMIT   = 12,  /* per-session transfer budget used up: input truncated (the log gives the resume offset) */
+    RC_ASWFAIL = 13,  /* audio-fix 2026-11-29: an audio track switch failed and so did the switch back; status audio= is
+                       * the track to restart on (the launcher restarts at the position instead of going home) */
+    RC_REOPEN  = 14,  /* seek-polish: an in-session seek (ctl "reopen") failed after the old feed was stopped; the
+                       * launcher restarts at /tmp/ub820run.base (the seek target) the classic way */
     RC_SIGNAL  = 128  /* + signal number: stopped cleanly by SIGINT/SIGTERM/SIGHUP */
 };
 
@@ -102,6 +107,10 @@ static void lend(int lvl){
     if(lvl >= g_loglevel){
         sbuf o; o.n = 0;
         sb_s(&o, g_logtag);
+        {   /* seek-polish 2026-11-29: UB820_LOGTS=1 -> "[wall ms % 1e8] " (same clock as mocpoll's 2nd column) */
+            static int ts = -1; if(ts < 0){ const char* e = getenv("UB820_LOGTS"); ts = e && *e == '1'; }
+            if(ts){ struct timespec t; clock_gettime(CLOCK_REALTIME, &t);
+                    sb_c(&o, '['); sb_i(&o, (t.tv_sec * 1000LL + t.tv_nsec / 1000000) % 100000000LL); sb_s(&o, "] "); } }
         if(lvl == LV_WARN) sb_s(&o, "WARNING: ");
         if(lvl == LV_ERR)  sb_s(&o, "ERROR: ");
         L.b[L.n] = 0; sb_s(&o, L.b); o.b[o.n++] = '\n';
@@ -169,8 +178,14 @@ enum { VCTL_PLAY = 0, VCTL_STOP = 1, VCTL_MUTE = 2, VCTL_UNMUTE = 3, VCTL_PAUSE_
 
 /* VIDEO property +0x11 codec ids (get_avd_video_codec @0x16d94) [C] */
 enum { VC_MPEG2 = 0, VC_H264 = 2, VC_VC1 = 3, VC_HEVC = 4, VC_VP9 = 5 };
+/* --- DivX agent block: MPEG-4 Part 2 (DivX/Xvid SP/ASP) = AVD video codec 5. Stock vcavsrv has no mapping; vcavsrv.m4
+ * returns (vcav - 0x20) from get_avd_video_codec's default case, so vcav 0x25 -> AVD 5, and fills the AVD codec info on
+ * the play-only start (findings/divx-hw-and-encode.md 1.10-1.13). With a stock vcavsrv 0x25 plays as H.264: no picture. */
+enum { VC_MPEG4 = 0x25 };
 static const struct { const char* name; int id; } g_codecs[] = {
-    { "mpeg2", VC_MPEG2 }, { "h264", VC_H264 }, { "vc1", VC_VC1 }, { "hevc", VC_HEVC }, { "vp9", VC_VP9 } };
+    { "mpeg2", VC_MPEG2 }, { "h264", VC_H264 }, { "vc1", VC_VC1 }, { "hevc", VC_HEVC }, { "vp9", VC_VP9 },
+    { "mpeg4", VC_MPEG4 } };
+/* --- end DivX agent block --- */
 static const char* codec_name(int id){
     for(unsigned i = 0; i < sizeof g_codecs / sizeof g_codecs[0]; i++) if(g_codecs[i].id == id) return g_codecs[i].name;
     return "?";
@@ -244,7 +259,7 @@ static struct {
 
 static const char USAGE[] =
 "usage: ub820play [options] <file.ts | ->\n"
-"  --codec mpeg2|h264|vc1|hevc|vp9  video codec (default: from the PMT)\n"
+"  --codec mpeg2|h264|vc1|hevc|vp9|mpeg4  video codec (default: from the PMT; mpeg4 needs vcavsrv.m4)\n"
 "  --4k | --hd                      4KOTT routing (UHD; the home UI is torn down) | DIVX routing (<=1080p, default)\n"
 "  --vpid PID  --pcrpid PID         video / PCR PID (default: from the PMT, else 0x1011)\n"
 "  --apid PID|none                  audio PID (default: first playable audio track in the PMT; none = video only)\n"
@@ -386,7 +401,9 @@ static struct {
 
 static int stream_type_codec(int st){
     switch(st){ case 0x01: case 0x02: return VC_MPEG2; case 0x1b: return VC_H264; case 0x24: return VC_HEVC;
-                case 0xea: return VC_VC1; default: return -1; }
+                case 0xea: return VC_VC1;
+                case 0x10: return VC_MPEG4;   /* DivX agent: MPEG-4 Visual (ffmpeg mpegts writes 0x10) */
+                default: return -1; }
 }
 /* PMT audio stream -> vcav audio codec: 1 = audio but not playable, -2 = not audio. `desc` = AC-3 (0x6a), E-AC-3
  * (0x7a) or DTS (0x7b) descriptor tag for DVB-style private streams (stream_type 0x06), else 0. */
@@ -576,6 +593,19 @@ static struct {
     const char* reason;
     int av, apid, acodec;                  /* A/V mode (VIDEO type 2) and the current audio track */
     int sw_pending; uint32_t sw_old; long long sw_t;   /* audio switch: AVD restarted, waiting for a new picture */
+    uint32_t sw_base;                                  /* audio switch: pacing clock base (45 kHz) at sw_t */
+    /* audio-fix BEGIN (2026-11-29): a switch that fails (no picture, a halt, a failed ioctl) within the guard window
+     * goes back to the previous track instead of ending playback; a failed switch back -> RC_ASWFAIL */
+    int sw_prev_pid, sw_prev_codec, sw_reverting; long long sw_guard_until;
+    /* audio-fix END */
+    int seek_gen; const char* seek_res;    /* seek-polish: last ctl "reopen" generation and its result (status seek=) */
+    int reopens, reopen_wait; long long reopen_t;
+    /* sync hold (2026-11-29): the session's first picture switches HDMI to the film's mode; the TV is black ~5 s
+     * while it re-syncs, so the film started unseen (user: the picture appeared at 0:05). Warm-up start: a silent
+     * first session takes the switch, then an in-session restart at the start position (warmup_fire), timed so its
+     * picture comes UB820_SYNCHOLD ms (5000) after the last 0xef change. (Pausing failed: PAUSE_OFF -1 there.) */
+    int sync_on, ef_last; long long ef_change_ms, sync_t0, ef_poll_ms;
+    int warm, warm_apid, warm_acodec, warm_fired; long long warm_due, warm_fired_t;   /* warm-up start (see warmup_*) */              /* reopen_wait: the first new picture after a reopen is still to come */
 } P;
 enum { STG_INIT, STG_CONNECT, STG_OPEN, STG_FEED, STG_TEARDOWN };   /* watchdog stages */
 static void hb(int stage);
@@ -584,7 +614,7 @@ static long long lead45(void){
     if(!P.wpcr_valid) return -1;
     uint32_t ref = P.elapsed ? P.elapsed : TS.pcr_first;     /* before the first picture: lead from the first PCR */
     if(P.sw_pending)                                          /* after an A/V restart: the clock as it would have run */
-        ref = P.sw_old + (uint32_t)((now_ms() - P.sw_t) * 45);
+        ref = P.sw_base + (uint32_t)((now_ms() - P.sw_t) * 45);
     return (long long)(int32_t)(P.wpcr - ref);
 }
 
@@ -606,6 +636,8 @@ static void status_write(void){
     sb_s(&s, " audio="); if(P.av){ sb_x(&s, (unsigned)P.apid); sb_c(&s, '/'); sb_s(&s, acodec_name(P.acodec)); } else sb_s(&s, "none");
     sb_s(&s, " rc="); if(P.state == ST_DONE) sb_i(&s, P.rc); else sb_c(&s, '-');
     if(P.reason){ sb_s(&s, " reason="); sb_s(&s, P.reason); }
+    if(P.seek_res){ sb_s(&s, " seek="); sb_i(&s, P.seek_gen); sb_c(&s, ':'); sb_s(&s, P.seek_res); }   /* seek-polish */
+    if(P.sync_on) sb_s(&s, " sync=1");                       /* sync hold: subovl shows "Loading..." meanwhile */
     sb_c(&s, '\n');
     char tmp[512]; size_t n = strlen(O.status);
     if(n + 5 > sizeof tmp) return;
@@ -657,7 +689,45 @@ static int pmt_acodec(int pid){
     for(int i = 0; i < TS.n_audio; i++) if(TS.audio[i].pid == pid) return TS.audio[i].acodec;
     return -1;
 }
-static void audio_switch(int pid, int acodec){
+static void audio_switch_do(int pid, int acodec, int revert);
+static void audio_switch(int pid, int acodec){ audio_switch_do(pid, acodec, 0); }
+/* audio-fix BEGIN: OSD message (subovl shows /tmp/ub820osd.msg for 4 s) + the launcher's "current track" line */
+static void osd_msg(const char* t){
+    const char* p = getenv("UB820_OSDMSG"); if(!p) p = "/tmp/ub820osd.msg"; if(!*p) return;
+    char k[256]; size_t n = strlen(p); if(n + 3 > sizeof k) return; memcpy(k, p, n); memcpy(k + n, ".k", 3);
+    int fd = open(k, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if(fd < 0) return;
+    write_all(fd, t, strlen(t)); write_all(fd, "\n", 1); close(fd); rename(k, p);
+}
+/* /tmp/ub820run.cur line 2 = the audio track index (PID - 0x1100) a seek restarts on: ub820keys / media.cgi write the
+ * new index before the switch is known to work; put the track that really plays back */
+static void cur_track_fix(int pid){
+    const char* p = getenv("UB820_CURFILE"); if(!p) p = "/tmp/ub820run.cur"; if(!*p || pid < 0x1100 || pid > 0x1107) return;
+    char b[2048]; int fd = open(p, O_RDONLY | O_CLOEXEC); if(fd < 0) return;
+    int n = (int)read(fd, b, sizeof b - 1); close(fd); if(n <= 0) return; b[n] = 0;
+    char* l1 = strchr(b, '\n'); char* l2 = l1 ? strchr(l1 + 1, '\n') : 0; if(!l2) return;
+    sbuf o; o.n = 0; *l1 = 0; sb_s(&o, b); sb_c(&o, '\n'); sb_i(&o, pid - 0x1100); *l2 = 0;
+    char* rest = l2 + 1; sb_c(&o, '\n'); sb_s(&o, rest);
+    char k[256]; size_t m = strlen(p); if(m + 3 > sizeof k) return; memcpy(k, p, m); memcpy(k + m, ".k", 3);
+    fd = open(k, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if(fd < 0) return;
+    write_all(fd, o.b, (size_t)o.n); close(fd); rename(k, p);
+}
+/* the switch to P.apid failed: go back to the previous track (once); returns 0 if playback goes on */
+static int audio_switch_revert(const char* why){
+    if(!P.sw_prev_pid || P.sw_reverting){
+        lo("audio switch back failed too ("); lo(why); lo("): stopping for a restart on PID "); lo_x((unsigned)P.apid);
+        lend(LV_ERR); return -1; }
+    int bad = P.apid, prev = P.sw_prev_pid, pc = P.sw_prev_codec;
+    lo("AUDIO SWITCH FAILED ("); lo(why); lo(") on PID "); lo_x((unsigned)bad); lo(" ("); lo(acodec_name(P.acodec));
+    lo("): back to PID "); lo_x((unsigned)prev); lend(LV_ERR);
+    { char m[160]; snprintf(m, sizeof m, "Audio track %d cannot be played here: back to audio track %d", bad - 0x1100 + 1, prev - 0x1100 + 1);
+      osd_msg(m); }
+    audio_switch_do(prev, pc, 1);
+    if(P.want_stop) return -1;
+    cur_track_fix(prev);
+    return 0;
+}
+/* audio-fix END */
+static void audio_switch_do(int pid, int acodec, int revert){
     if(!P.av){ LOG1(LV_WARN, "audio switch ignored: playing video-only (--apid none or no playable audio track); "
                               "A/V needs a restart"); return; }
     if(acodec < 0) acodec = pmt_acodec(pid);
@@ -665,16 +735,32 @@ static void audio_switch(int pid, int acodec){
                     lend(LV_WARN); return; }
     if(pid == P.apid && acodec == P.acodec){ LOG1(LV_INFO, "audio switch: already on that track"); return; }
     if(!P.started){ P.apid = pid; P.acodec = acodec; set_audio_prop(pid, acodec); return; }
-    lo("audio switch to PID "); lo_x((unsigned)pid); lo(" ("); lo(acodec_name(acodec)); lo(")"); lend(LV_INFO);
+    lo(revert ? "audio switch BACK to PID " : "audio switch to PID "); lo_x((unsigned)pid); lo(" ("); lo(acodec_name(acodec)); lo(")"); lend(LV_INFO);
     hb(STG_FEED);
-    if(actl(ACTL_STOP) < 0 || set_audio_prop(pid, acodec) < 0){ P.want_stop = 1; P.rc = RC_PLAY; P.reason = "audio-switch-failed"; return; }
-    vctl(P.v, VCTL_UNMUTE);
-    if(actl(ACTL_PLAY) < 0){ P.want_stop = 1; P.rc = RC_PLAY; P.reason = "audio-switch-failed"; return; }
+    /* audio-fix: remember where we came from (not for the switch back); a failed ioctl -> switch back, else stop */
+    int from_pid = P.apid, from_codec = P.acodec;
+    if(!revert){ P.sw_reverting = 0; } else P.sw_reverting = 1;
+    if(actl(ACTL_STOP) < 0 || set_audio_prop(pid, acodec) < 0 || (vctl(P.v, VCTL_UNMUTE), actl(ACTL_PLAY) < 0)){
+        P.apid = pid; P.acodec = acodec;
+        if(!revert){ P.sw_prev_pid = from_pid; P.sw_prev_codec = from_codec; if(audio_switch_revert("ioctl") == 0) return; }
+        P.want_stop = 1; P.rc = RC_ASWFAIL; P.reason = "audio-switch-failed";
+        if(revert){ P.apid = pid; P.acodec = acodec; }   /* the launcher restarts on this (the previous) track */
+        return; }
     vctl(P.v, VCTL_UNMUTE);
     P.apid = pid; P.acodec = acodec;
+    if(!revert){ P.sw_prev_pid = from_pid; P.sw_prev_codec = from_codec; }
+    {   const char* g = getenv("UB820_ASWGUARD"); long gs = g ? atol(g) : 45;   /* s; 0 = old behaviour (halt = exit) */
+        P.sw_guard_until = gs > 0 ? now_ms() + gs * 1000 : 0; }
     /* AVD restarted: elapsed may read 0 or stay frozen at the old value until the next IRAP is shown. Until it
      * moves to something new, pace on the old value advanced by wall clock and re-arm the start-up grace. */
-    P.sw_pending = 1; P.sw_old = P.elapsed; P.sw_t = now_ms();
+    /* A switch while an earlier one still waits for its first picture (2026-11-29): continue the wall-clock pacing
+     * clock instead of restarting it at the frozen elapsed. Restarting it moved the clock back by the time since the
+     * earlier switch: the lead rose above the target, feeding stopped, the next IRAP never arrived and the picture
+     * stayed frozen for good (Cujo, AUDIO pressed every 5 s: frozen from the 2nd switch on). sw_old stays the frozen
+     * elapsed: the new picture is detected as elapsed moving away from it. */
+    long long swt = now_ms();
+    uint32_t clk = P.sw_pending ? P.sw_base + (uint32_t)((swt - P.sw_t) * 45) : P.elapsed;
+    P.sw_pending = 1; P.sw_old = P.elapsed; P.sw_base = clk; P.sw_t = swt;
     P.presenting = 0; P.t_play = P.sw_t; P.el_change_ms = P.sw_t;
     P.want_status = 1;
 }
@@ -682,8 +768,11 @@ static void audio_switch(int pid, int acodec){
 /* ======================================================================================================== */
 /* control commands                                                                                         */
 /* ======================================================================================================== */
+/* seek-polish: pending ctl "reopen" (set by ctl_command, run by the main loop) */
+static char g_reopen_path[200]; static int g_reopen, g_reopen_gen, g_reopen_apid = -1, g_reopen_acodec = -1;
 static void do_pause(int on){
     if(!P.started || P.v < 0){ LOG1(LV_WARN, "pause/resume ignored: not playing yet"); return; }
+    (void)0;   /* sync hold: a pause during the warm-up start is simply applied (the restart clears it) */
     if(on == P.paused) return;
     /* VIDEO sub 4/5 = do_pause_on/off -> AVD_ControlMode [C code]; UNTESTED live on the raw-TS path */
     if(vctl(P.v, on ? VCTL_PAUSE_ON : VCTL_PAUSE_OFF) < 0) return;
@@ -709,6 +798,22 @@ static void ctl_command(char* c){
         if(e1 == a || pid <= 0 || pid >= 0x1fff || (*e1 && codec < 0)){ LOG1(LV_WARN, "usage: audio <pid> [codec]"); return; }
         audio_switch((int)pid, codec);
     }
+    /* seek-polish BEGIN: "reopen <fifo|file> <gen> [<apid> <acodec>]" = in-session seek: stop the A/V decode, drop
+     * what is queued, read the new input (a new ffmpeg started at the target) and restart the decode, with the
+     * vcavsrv session, MOC routing and so the HDMI mode kept. Done in the main loop (g_reopen). */
+    else if(!strncmp(c, "reopen ", 7)){
+        char* a = c + 7; while(*a == ' ') a++;
+        char* e1 = a; while(*e1 && *e1 != ' ') e1++;
+        size_t n = (size_t)(e1 - a);
+        if(!n || n >= sizeof g_reopen_path){ LOG1(LV_WARN, "usage: reopen <path> <gen> [<apid> <acodec>]"); return; }
+        memcpy(g_reopen_path, a, n); g_reopen_path[n] = 0;
+        g_reopen_gen = (int)strtol(e1, &e1, 0); g_reopen_apid = -1; g_reopen_acodec = -1;
+        while(*e1 == ' ') e1++;
+        if(*e1){ long ap = strtol(e1, &e1, 0); while(*e1 == ' ') e1++; int ac = *e1 ? parse_acodec(e1) : -1;
+                 if(ap > 0 && ap < 0x1fff && ac >= 0){ g_reopen_apid = (int)ap; g_reopen_acodec = ac; } }
+        g_reopen = 1;
+    }
+    /* seek-polish END */
     else { lo("unknown control command '"); lo(c); lo("'"); lend(LV_WARN); }
 }
 static void ctl_poll(void){
@@ -754,6 +859,7 @@ static moc2_t MOC_SetMonitorSelect, MOC_BindDecoder, MOC_MapStreamWidget;
 static moc1_t MOC_UnmapStreamWidget; static mocsz_t MOC_ChangeSizeStreamWidget;
 static mocattr_t MOC_SetMonitorAttributes, MOC_SetOSDAttributes;
 static rpcs_t RPC_start_; static rpce_t RPC_end_;
+static mocattr_t MOC_GetMonitorAttributes;
 static int moc_mapped, moc_pm_set;
 
 static void moclog(const char* what, int rc){
@@ -770,6 +876,7 @@ static int moc_load(void){
     MOC_ChangeSizeStreamWidget = (mocsz_t)  dlsym(m, "_MOC_ChangeSizeStreamWidget");
     MOC_SetMonitorAttributes   = (mocattr_t)dlsym(m, "_MOC_SetMonitorAttributes");
     MOC_SetOSDAttributes       = (mocattr_t)dlsym(m, "_MOC_SetOSDAttributes");
+    MOC_GetMonitorAttributes   = (mocattr_t)dlsym(m, "_MOC_GetMonitorAttributes");   /* sync hold (optional) */
     void* rp = dlopen("librpc.so", RTLD_NOW | RTLD_GLOBAL);      /* libmoc's DT_NEEDED: already loaded */
     RPC_start_ = (rpcs_t)dlsym(rp ? rp : RTLD_DEFAULT, "RPC_start");
     RPC_end_   = (rpce_t)dlsym(rp ? rp : RTLD_DEFAULT, "RPC_end");
@@ -777,6 +884,41 @@ static int moc_load(void){
        !MOC_ChangeSizeStreamWidget || !MOC_SetMonitorAttributes || !MOC_SetOSDAttributes || !RPC_start_ || !RPC_end_){
         LOG1(LV_ERR, "libmoc/librpc: missing symbols"); return -1; }
     return 0;
+}
+/* sync hold: mocserver's HDMI output video format (monitor attribute 0xef: 0x44 = 4K24P, 0x41 = 4K60P ...), -1 = n/a */
+static int moc_hdmi_format(void){
+    if(!MOC_GetMonitorAttributes || !RPC_start_) return -1;
+    void* ctx = 0; RPC_start_(0, 0, &ctx);
+    uint16_t a[2] = { 0xef, 0xffff };
+    int r = MOC_GetMonitorAttributes(a, 1, "sync_hold", "ub820play", __LINE__);
+    RPC_end_(ctx);
+    return r ? -1 : (int)(int16_t)a[1];
+}
+/* The MOC RPC blocks for seconds while mocserver switches the HDMI mode (seen: 4.5 s), so 0xef is watched by a child
+ * process (no fds but stderr) that writes the value and the time each change came back into shared memory. */
+static struct efmon { volatile int ef, stop; volatile long long change_ms; } *EFM; static pid_t g_efm_pid = -1;
+static void efmon_start(int ef0){
+    EFM = mmap(0, sizeof *EFM, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if(EFM == MAP_FAILED){ EFM = 0; return; }
+    EFM->ef = ef0; EFM->change_ms = 0; EFM->stop = 0;
+    pid_t parent = getpid(), c = fork();
+    if(c < 0){ munmap((void*)EFM, sizeof *EFM); EFM = 0; return; }
+    if(c > 0){ g_efm_pid = c; return; }
+    for(int fd = 0; fd < 1024; fd++) if(fd != 2) close(fd);
+    signal(SIGINT, SIG_IGN); signal(SIGHUP, SIG_IGN);
+    long long t0 = now_ms(); int last = ef0;
+    while(!EFM->stop && getppid() == parent && now_ms() - t0 < 120000){
+        long long tq = now_ms(); int ef = moc_hdmi_format(); long long dq = now_ms() - tq;
+        /* a call that blocked (> 800 ms) spanned a mode switch, even if it returns the mode it started in (the
+         * 4K60P -> 4K24P -> 4K60P flash at the vcavsrv start with UB820_24P=0 took 3.6 s) */
+        if(ef >= 0 && (ef != last || dq > 800)){ EFM->change_ms = now_ms(); last = ef; EFM->ef = ef; }
+        usleep(100000);
+    }
+    _exit(0);
+}
+static void efmon_stop(void){
+    if(EFM) EFM->stop = 1;
+    if(g_efm_pid > 0 && waitpid(g_efm_pid, 0, WNOHANG) == g_efm_pid) g_efm_pid = -1;
 }
 /* ACE memory pool as apl_mgr sees it: 1 attached (home can draw), 0 detached (home gets Final'd), -1 unknown */
 static int moc_pool_attached(void){
@@ -1004,6 +1146,14 @@ static int set_properties(void){
     put32(vp, 0x28, (uint32_t)O.fps1000);                       /* rate x1000; > 50000 picks size class 6 [C] */
     put32(vp, 0x30, 0);
     put32(vp, 0x34, 0);                                         /* 0 = do_avd_start (AVD_Start + AVD_Play) */
+    /* --- DivX agent block: MPEG-4 Part 2 must start through vcavsrv's play-only path (+0x34 = 1 -> 0x1748c,
+     * AVD_Play only). libavd's AVD_Start leaves the VID codec-info pointer NULL for AVD codecs 5 and 10
+     * (FUN_2915e530) and its start worker dereferences it -> vcavsrv SIGSEGV (E-M1). vcavsrv.m4 fills the info
+     * {1, 2*fps*1000, width, height} on the play-only path, from VIDEO prop +0x28/+0x1c/+0x18: pass --size/--fps.
+     * UB820_PLAYONLY=0|1 overrides for any codec (experiments). */
+    { const char* po = getenv("UB820_PLAYONLY");
+      if(po ? atoi(po) : O.codec == VC_MPEG4) put32(vp, 0x34, 1); }
+    /* --- end DivX agent block --- */
     if(ioc(P.v, VIDEO_IOCSETPROPERTY, vp, 0x44) < 0){ LOG1(LV_ERR, "VIDEO_IOCSETPROPERTY failed"); return -1; }
     if(P.av && set_audio_prop(P.apid, P.acodec) < 0) return -1;   /* read by the A/V start (0x12dbc) */
     return 0;
@@ -1019,12 +1169,36 @@ static void poll_clock(long long now){
     }
     if(P.sw_pending){
         if(!et[0] || et[0] == P.sw_old) return;
+        /* seek-polish: after a reopen, only a PTS of the new input counts (a stale value of the old one read as
+         * "picture again" 51 ms after a reopen once) */
+        if(P.reopen_wait && TS.pts_first_valid && ((int32_t)(et[0] - TS.pts_first) < -90000 ||
+           (TS.pts_max_valid && (int32_t)(et[0] - TS.pts_max) > 90000))) return;
+        P.reopen_wait = 0;
+        if(P.sync_on){ P.sync_on = 0; efmon_stop(); lo("warm-up start done: picture "); lo_i(now - P.sync_t0);
+                       lo(" ms after the first one"); lend(LV_INFO); }
         P.sw_pending = 0; P.presenting = 1; P.elapsed = et[0]; P.el_change_ms = now;
-        lo("picture again "); lo_i(now - P.sw_t); lo(" ms after the audio switch"); lend(LV_INFO);
+        lo("picture again "); lo_i(now - P.sw_t); lo(P.sw_guard_until ? " ms after the audio switch" : " ms after the start/seek"); lend(LV_INFO);
         return;
     }
     if(et[0] != P.elapsed){
-        if(!P.presenting && et[0]){ P.presenting = 1; lo("first picture after "); lo_i(now - P.t_play); lo(" ms"); lend(LV_INFO); }
+        if(!P.presenting && et[0]){ P.presenting = 1; lo("first picture after "); lo_i(now - P.t_play); lo(" ms"); lend(LV_INFO);
+            /* warm-up start: this first picture (of a silent session, see main) switched HDMI to the film's mode, or
+             * not. Restart in-session at the start position with the real audio track once HDMI has been stable
+             * long enough that the restart's own picture (~2 s after it) lands on a TV that has locked. */
+            if(P.warm && !P.warm_fired){
+                static long hold = -2, est = -2;
+                if(hold == -2){ const char* e = getenv("UB820_SYNCHOLD"); hold = e ? atol(e) : 5000; }
+                if(est == -2){ const char* e = getenv("UB820_SYNCEST"); est = e ? atol(e) : 1000; }   /* restart -> picture: ~0.9 s measured */
+                int ef = EFM ? EFM->ef : -1;
+                /* any change counts, also one that came back to the starting mode (the stale-mode flash at the
+                 * vcavsrv start, e.g. 4K60P -> 4K24P -> 4K60P with UB820_24P=0): the TV re-synced for it too */
+                if(EFM && EFM->change_ms){ P.ef_last = ef; P.ef_change_ms = EFM->change_ms; }
+                long long due = P.ef_change_ms ? P.ef_change_ms + hold - est : now;
+                P.warm_due = due > now ? due : now; P.sync_t0 = now;
+                lo("warm-up start: first picture (HDMI 0xef="); lo_x((unsigned)ef);
+                if(P.ef_change_ms){ lo(", changed "); lo_i(now - P.ef_change_ms); lo(" ms ago"); } else lo(", unchanged");
+                lo("): restart from the start position in "); lo_i(P.warm_due - now); lo(" ms"); lend(LV_INFO); }
+        }
         P.elapsed = et[0]; P.el_change_ms = now;
     }
 }
@@ -1127,6 +1301,105 @@ static int ready_to_write(void){
     return 1;
 }
 
+/* ---- seek-polish BEGIN: in-session seek (ctl "reopen"), 2026-11-29, findings/seek-polish.md ----
+ * The classic seek tears the whole session down (VcAvCtrl release, MOC unroute, vcavsrv exit) and starts a new one:
+ * 3-15 s of gap and, with 24p, two HDMI re-syncs (24 -> 59.94 at the teardown, -> 24 at the new first picture).
+ * An audio track switch showed that AUDIO STOP/PLAY (= AVD stop/start of A and V) keeps the HDMI mode (0xef stays
+ * 4K24P). So a seek does the same here: A/V stop, the stream ring reset (STREAM 0xd608, as at open), the new input,
+ * a fresh prebuffer, then A/V start + STREAM PLAY, exactly like the first start. Returns 0 ok, 1 refused (nothing
+ * changed: playback goes on), -1 failed after the old feed was stopped (-> RC_REOPEN). */
+/* warm-up start, the restart: ub820run.sh --seek base <real apid> <codec> (the launcher's in-session seek helper; it
+ * reads the start position from /tmp/ub820run.base), detached */
+static void warmup_fire(long long now){
+    P.warm_fired = 1; P.warm_fired_t = now;
+    char ap[16], ac[8]; snprintf(ap, sizeof ap, "0x%x", (unsigned)P.warm_apid); snprintf(ac, sizeof ac, "%d", P.warm_acodec);
+    pid_t c = fork();
+    if(c == 0){
+        sigset_t e; sigemptyset(&e); sigprocmask(SIG_SETMASK, &e, 0);
+        for(int fd = 3; fd < 1024; fd++) close(fd);
+        int dn = open("/dev/null", O_RDWR); if(dn >= 0){ dup2(dn, 0); dup2(dn, 1); }
+        setsid();
+        char* av[] = { "/bin/busybox", "sh", "/tmp/ub820run.sh", "--seek", "base", ap, ac, 0 };
+        char* envp[] = { "PATH=/sbin:/bin:/usr/sbin:/usr/bin",
+            "LD_LIBRARY_PATH=/usr_root/lib:/lib:/usr/lib:/usr/X11R6/lib:/usr/dtvrec/lib:/usr/local/lib", 0 };
+        execve(av[0], av, envp); _exit(127); }
+    lo("warm-up start: restart requested (helper pid "); lo_i(c); lo(", audio "); lo(ap); lo(")"); lend(LV_INFO);
+}
+static int reopen_now(void){
+    long long t0 = now_ms();
+    P.seek_gen = g_reopen_gen;
+    if(!P.started || !P.av){ LOG1(LV_WARN, "reopen refused: not playing A/V"); P.seek_res = "refused"; P.want_status = 1; return 1; }
+    int fd = open(g_reopen_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if(fd < 0){ lo("reopen refused: open "); lo(g_reopen_path); lo(": "); lo(strerror(errno)); lend(LV_WARN);
+                P.seek_res = "refused"; P.want_status = 1; return 1; }
+    lo("seek (reopen #"); lo_i(g_reopen_gen); lo("): "); lo(g_reopen_path); lend(LV_INFO);
+    P.seek_res = "busy"; status_write();
+    hb(STG_FEED);
+    if(P.paused){ vctl(P.v, VCTL_PAUSE_OFF); P.paused = 0; }
+    if(actl(ACTL_STOP) < 0) LOG1(LV_WARN, "reopen: A/V stop failed (going on)");
+    {   long long tw = now_ms(); int inf;            /* let in-flight FeedDecs complete before the ring reset */
+        while((inf = query_inflight()) > 0 && now_ms() - tw < 1000){ drain_events(); usleep(20000); hb(STG_FEED); }
+        if(inf > 0){ lo("reopen: "); lo_i(inf); lo(" transfers still in flight after 1 s (resetting anyway)"); lend(LV_WARN); } }
+    drain_events();
+    {   const char* rm = getenv("UB820_REOPEN_RESET");     /* 0 = no ring reset (experiment) */
+        if(!rm || atoi(rm)){
+            VcAvIoctl_funcR(P.s, STREAM_IOCRESET, 0, "ub820play", __LINE__);
+            uint8_t sp[0x40]; memset(sp, 0, sizeof sp); ioc(P.s, STREAM_IOCGETPROPERTY, sp, 0x40);
+            sp[0] = STREAM_TYPE_TS188; sp[1] = 0;
+            if(ioc(P.s, STREAM_IOCSETPROPERTY, sp, 0x40) < 0){ LOG1(LV_ERR, "reopen: STREAM_IOCSETPROPERTY failed"); close(fd); return -1; }
+        } }
+    lo("reopen: decode stopped + ring reset in "); lo_i(now_ms() - t0); lo(" ms"); lend(LV_INFO);
+    {   /* the display clock as it reads now (stopped): "picture again" = moving away from THIS value */
+        uint32_t et[2] = { 0, 0 };
+        if(VcAvIoctl_func(P.s, STREAM_IOCELAPSED, et, 8, "ub820play", __LINE__) >= 0) P.elapsed = et[0]; }
+    /* the new input replaces the old one (closing it ends the old ffmpeg with EPIPE) */
+    close(IN.fd); IN.fd = fd; IN.is_stdin = 0; IN.eof = 0; IN.rlen = 0; IN.ro = 0; IN.synced = 0; IN.m2ts_checked = 0;
+    IN.in_pos = 0; IN.skipped = 0; IN.resyncs = 0;
+    BLK.len = 0; BLK.pcr_valid = 0; BLK.cap = O.block;
+    TS.pcr_first_valid = TS.pcr_any_valid = TS.pts_first_valid = TS.pts_max_valid = 0;
+    P.wpcr_valid = 0; P.written_in_pos = 0; P.sw_pending = 0; P.sw_guard_until = 0; P.presenting = 0;
+    /* an audio switch done as a reopen: the same guard as a live switch (no picture / halt -> back to this track) */
+    if(g_reopen_apid > 0 && (g_reopen_apid != P.apid || g_reopen_acodec != P.acodec)){
+        P.sw_prev_pid = P.apid; P.sw_prev_codec = P.acodec; P.sw_reverting = 0;
+        P.apid = g_reopen_apid; P.acodec = g_reopen_acodec;
+        lo("reopen: audio track -> PID "); lo_x((unsigned)P.apid); lo(" ("); lo(acodec_name(P.acodec)); lo(")"); lend(LV_INFO);
+        P.sw_guard_until = -1;                             /* armed below, once PLAY is sent */
+    }
+    if(set_audio_prop(P.apid, P.acodec) < 0) return -1;
+    /* prebuffer like the first start: 2 MB of packets, then a short read-ahead (UB820_REOPEN_PREREAD MiB, default 4,
+     * max 1.5 s). No data within 20 s (ffmpeg not started / NAS stalled) = failed. A FIFO without a writer reads as
+     * EOF: EOF counts only after some data came in or after 20 s. */
+    long long tp = now_ms(); long long got_t = 0;
+    while(!g_sig && BLK.len + TS_PKT <= PREBUF_MAX && now_ms() - tp < 20000){
+        hb(STG_FEED);
+        if(IN.eof && IN.in_pos + IN.rlen == 0 && BLK.len == 0){ IN.eof = 0; usleep(50000); }   /* no writer yet */
+        if(input_done()) break;
+        wait_events(1, 100);
+        if(packetize(PREBUF_MAX) < 0) return -1;
+        if(!got_t && BLK.len){ got_t = now_ms(); lo("reopen: first data after "); lo_i(got_t - tp); lo(" ms"); lend(LV_INFO); }
+    }
+    if(g_sig || BLK.len == 0){ LOG1(LV_ERR, "reopen: no MPEG-TS data from the new input"); return -1; }
+    {   long pre = 4L * 1024 * 1024; const char* e = getenv("UB820_REOPEN_PREREAD"); if(e) pre = atol(e) * 1024L * 1024;
+        if(pre > RBUF_CAP - 1024 * 1024) pre = RBUF_CAP - 1024 * 1024;
+        long long tr = now_ms();
+        while(!g_sig && pre > 0 && !IN.eof && IN.rlen < pre && now_ms() - tr < 1500){ hb(STG_FEED); wait_events(1, 50); } }
+    hb(STG_FEED);
+    if(write_block() < 0) return -1;
+    vctl(P.v, VCTL_UNMUTE);
+    if(actl(ACTL_PLAY) < 0){ LOG1(LV_ERR, "reopen: AUDIO PLAY (A/V start) failed"); return -1; }
+    { uint8_t pa[0x80]; memset(pa, 0, sizeof pa); pa[0] = 2; ioc(P.s, STREAM_IOCPLAY, pa, 0x80); }
+    vctl(P.v, VCTL_UNMUTE);
+    /* pacing until the first new picture: the new first PCR advanced by wall clock (as after an audio switch) */
+    long long now = now_ms();
+    P.sw_pending = 1; P.sw_old = P.elapsed; P.sw_base = TS.pcr_first_valid ? TS.pcr_first : P.wpcr; P.sw_t = now;
+    P.t_play = now; P.el_change_ms = now; P.state = ST_PLAYING; P.reopens++; P.reopen_wait = 1; P.reopen_t = now;
+    if(P.sw_guard_until < 0){ const char* g = getenv("UB820_ASWGUARD"); long gs = g ? atol(g) : 45; P.sw_guard_until = gs > 0 ? now + gs * 1000 : 0; }
+    P.seek_res = "ok"; P.want_status = 1;
+    if(P.warm){ P.warm = 0; P.sw_guard_until = 0; }   /* warm-up restart: not an audio-switch guard; sync=1 until the picture */
+    lo("reopen: PLAY after "); lo_i(now - t0); lo(" ms (prebuffer "); lo_i(P.bytes); lo(" bytes total)"); lend(LV_INFO);
+    return 0;
+}
+/* ---- seek-polish END ---- */
 int main(int argc, char** argv){
     if(parse_args(argc, argv) < 0) return RC_USAGE;
     signals_setup();
@@ -1214,6 +1487,8 @@ int main(int argc, char** argv){
     if(env_int("VMOC", 1)){
         if(WD){ WD->pm = O.route4k ? MOC_PLAYMODE_VIERACAST : MOC_PLAYMODE_DIVX; WD->routed = 1; }
         P.routed = 1;
+        P.ef_last = moc_hdmi_format(); P.ef_change_ms = 0;     /* sync hold: the mode before we touch anything */
+        {   const char* e = getenv("UB820_SYNCHOLD"); if((!e || atol(e) > 0) && P.ef_last >= 0) efmon_start(P.ef_last); }
         int rr = moc_route(O.route4k ? AVDEV_SW_VIDEODL : AVDEV_SW_DIVX, O.route4k ? MOC_PLAYMODE_VIERACAST : MOC_PLAYMODE_DIVX);
         if(WD) WD->pm = moc_pm_set;
         if(rr < 0){ LOG1(LV_ERR, "MOC routing failed (nothing opened on vcavsrv)"); P.rc = RC_MOC; goto teardown; }
@@ -1235,6 +1510,14 @@ int main(int argc, char** argv){
     /* order matters: video, stream, THEN audio (vcav_av_open pairs the audio OPEN with the video handle) */
     if((P.v = open_video()) < 0 || (P.s = open_stream()) < 0 || (P.au = open_audio()) < 0){ P.rc = RC_OPEN; goto teardown; }
     hb(STG_OPEN);
+    /* warm-up start (2026-11-29 night, findings/seek-polish.md §7): the first session start runs SILENT (audio on an
+     * unused PID): HDMI switches to the film's mode at its first picture while "Loading..." is up, then an in-session
+     * restart at the start position with the real track. The film is seen and heard from its start on a TV that has
+     * locked, and the decoder starts warm (no frames skipped). UB820_WARMUP=0 or UB820_SYNCHOLD=0 = off. */
+    {   const char* w = getenv("UB820_WARMUP"); const char* h = getenv("UB820_SYNCHOLD");
+        if(P.av && (!w || atoi(w)) && (!h || atol(h) > 0) && EFM && access("/tmp/ub820run.seekcmd", R_OK) == 0){
+            P.warm = 1; P.warm_apid = P.apid; P.warm_acodec = P.acodec; P.apid = 0x1107; P.acodec = AC_AC3;
+            P.sync_on = 1; LOG1(LV_INFO, "warm-up start: silent first start, then a restart at the start position"); } }
     if(set_properties() < 0){ P.rc = RC_PROP; goto teardown; }
     /* health probe before any data: unmute needs an AVD channel this vcavsrv really opened. If it fails, an earlier
      * vcavsrv crash left SHMAVD/avccdd state behind and PLAY would SEGV vcavsrv: only a reboot clears it. */
@@ -1247,6 +1530,11 @@ int main(int argc, char** argv){
     hb(STG_FEED);
     if(write_block() < 0){ P.rc = RC_WRITE; goto teardown; }
     if((P.rc = start_playback()) != 0) goto teardown;
+    /* warm-up start: also blank the video layer (VIDEO mute) so the warm-up picture cannot show even when the OSD
+     * plane is lost for a moment (gserver flips plane 7 while the admin view repaints). The restart unmutes.
+     * UB820_WARMMUTE=0 = off. */
+    if(P.warm){ const char* m = getenv("UB820_WARMMUTE");
+        if(!m || atoi(m)){ int r = vctl(P.v, VCTL_MUTE); lo("warm-up start: video muted ("); lo_i(r); lo(")"); lend(LV_INFO); } }
     P.state = ST_PLAYING;
     BLK.cap = O.block;
 
@@ -1259,7 +1547,26 @@ int main(int argc, char** argv){
             hb(STG_FEED);
             if(g_sig){ lo("signal "); lo_i(g_sig); lo(": stopping"); lend(LV_INFO); P.rc = RC_SIGNAL + g_sig; P.reason = "signal"; break; }
             if(P.want_stop){ LOG1(LV_INFO, "stop requested"); break; }
+            if(g_reopen && (P.state == ST_PLAYING || P.state == ST_DRAINING)){   /* seek-polish: in-session seek */
+                g_reopen = 0; int rr = reopen_now();
+                if(rr < 0){ P.seek_res = "failed"; P.rc = RC_REOPEN; P.reason = "reopen-failed"; break; }
+                continue; }
             if(now - last_poll >= 50){ poll_clock(now); last_poll = now; }
+            /* sync hold: watch 0xef (every 150 ms) from the start until the hold is over; resume UB820_SYNCHOLD ms
+             * after the last change (max 15 s) */
+            if(EFM && !EFM->stop && P.presenting && !P.sync_on) efmon_stop();     /* no hold (or it is over) */
+            if(P.warm && P.presenting && !P.warm_fired && now >= P.warm_due) warmup_fire(now);
+            /* the restart never took (helper missing / refused): give up the warm-up, switch to the real track live */
+            if(P.warm && P.warm_fired && P.sync_on && now - P.warm_fired_t > 15000){
+                LOG1(LV_WARN, "warm-up restart did not happen in 15 s: real audio track switched in live");
+                P.sync_on = 0; P.warm = 0; efmon_stop(); P.want_status = 1; audio_switch(P.warm_apid, P.warm_acodec); }
+            if(EFM && !EFM->stop && now - P.ef_poll_ms >= 50){
+                P.ef_poll_ms = now; int ef = EFM->ef;
+                if(ef != P.ef_last && EFM->change_ms){ lo("HDMI 0xef "); lo_x((unsigned)P.ef_last); lo(" -> "); lo_x((unsigned)ef);
+                    lo(" ("); lo_i(now - EFM->change_ms); lo(" ms ago)"); lend(LV_INFO);
+                    P.ef_last = ef; P.ef_change_ms = EFM->change_ms; }
+
+            }
 
             if(P.state == ST_PLAYING){
                 if(packetize(BLK.cap) < 0){ P.rc = RC_INPUT; break; }
@@ -1279,12 +1586,24 @@ int main(int argc, char** argv){
                 /* halt / underrun detection (not while paused; timers restart on pause transitions) */
                 if(P.state == ST_PLAYING && !P.paused){
                     long long ld = lead45();
+                    /* audio-fix: within the guard window after a track switch, a missing picture or a halt is the
+                     * switch failing: go back to the previous track (picture again at the next IRAP) */
+                    if(P.sw_guard_until && now < P.sw_guard_until &&
+                       ((!P.presenting && now - P.t_play > start_ms) ||
+                        (P.presenting && now - P.el_change_ms > halt_ms && (!P.wpcr_valid || ld > 45000 / 2)))){
+                        const char* why = P.presenting ? "decoder halt" : "no picture";
+                        if(audio_switch_revert(why) == 0){ P.sw_guard_until = now_ms() + 45000; continue; }
+                        P.rc = RC_ASWFAIL; P.reason = "audio-switch-failed"; P.apid = P.sw_prev_pid ? P.sw_prev_pid : P.apid;
+                        P.acodec = P.sw_prev_pid ? P.sw_prev_codec : P.acodec; break;
+                    }
                     if(!P.presenting && now - P.t_play > start_ms){
                         lo("decoder never presented a picture ("); lo_i(now - P.t_play); lo(" ms after PLAY, "); lo_i(P.bytes);
                         lo(" bytes written): wrong --codec/--vpid, or no decodable picture");
                         if(P.av){ lo("; A/V mode: is there audio on PID "); lo_x((unsigned)P.apid); lo("? (else --apid none)"); }
                         lend(LV_ERR);
-                        P.rc = RC_HALT; P.reason = "no-picture"; break;
+                        P.rc = RC_HALT; P.reason = "no-picture";
+                        if(P.reopens){ P.rc = RC_REOPEN; P.reason = "reopen-no-picture"; }   /* seek-polish: classic restart */
+                        break;
                     }
                     if(P.presenting && now - P.el_change_ms > halt_ms){
                         /* pending = data ahead of the clock, or a block ready to go that the gate keeps refusing */
@@ -1294,7 +1613,11 @@ int main(int argc, char** argv){
                             lo(" ms, lead "); lo_t(ld); lo(" s"); if(ready) lo(", a ready block refused by the in-flight gate");
                             lo(" (writes "); lo_i(P.writes); lo(", bytes ");
                             lo_i(P.bytes); lo(", inflight "); lo_i(P.inflight); lo("): stopping cleanly"); lend(LV_ERR);
-                            P.rc = RC_HALT; P.reason = "halt"; break;
+                            P.rc = RC_HALT; P.reason = "halt";
+                            /* seek-polish: a halt soon after a reopen = the reopen did not take: classic restart at
+                             * the target, never home */
+                            if(P.reopens && now - P.reopen_t < 30000){ P.rc = RC_REOPEN; P.reason = "reopen-halt"; }
+                            break;
                         } else if(!warned_underrun){
                             warned_underrun = 1;
                             LOG1(LV_WARN, "UNDERRUN: the display clock caught up with the input (input slower than real time?)");
@@ -1326,6 +1649,7 @@ int main(int argc, char** argv){
     }
 
 teardown:
+    efmon_stop(); if(g_efm_pid > 0){ kill(g_efm_pid, SIGKILL); waitpid(g_efm_pid, 0, 0); g_efm_pid = -1; }   /* sync hold */
     /* balanced, mirrors the omplayer close path; MOC restore last, after vcavsrv released AVD */
     P.state = ST_STOPPING; status_write();
     hb(STG_TEARDOWN);
