@@ -101,3 +101,4 @@ Panasonic's property.
 
 - [docs/NATIVE-PLAYER.md](docs/NATIVE-PLAYER.md) — **a working native media player**: hardware 4K HDR decode via vcavsrv raw-TS, on-device static ffmpeg, audio/subtitles, web + on-screen remote (sources in `examples/player/`)
 - [docs/NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md) — 2026-11-29 player work: in-session seek/audio switch, warm-up start, PTS fix, 24p, front panel, resume, boot auto-load, home tile, `/conf` lesson
+- [docs/SUPPORTED-FORMATS.md](docs/SUPPORTED-FORMATS.md) — **supported formats at a glance**: resolutions, frame rates / HDMI output, HDR, video and audio codecs, subtitles, containers (working / should work / doesn't work)
