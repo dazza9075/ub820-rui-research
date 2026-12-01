@@ -80,7 +80,7 @@ on or off.
 | AAC-LC (mono, stereo) | copied | copied | ✅ | |
 | HE-AAC, multichannel AAC | → AC-3 | → AC-3 | ✅ | |
 | MP3, MP2 | copied | copied | ✅ | |
-| Dolby Digital Plus (E-AC-3) | copied | copied | 🟡 | plays; whether the soundbar sees it as DD+ / Atmos is untested |
+| Dolby Digital Plus (E-AC-3) | copied | copied | 🟡 | plays;  DD+ / Atmos is working |
 | LPCM, FLAC, Vorbis, Opus | → AC-3 | → AC-3 | ✅ | works, but lossy: no lossless PCM path for films yet (the music player's opt-in BD LPCM path was silent by ear on 2026-12-01) |
 
 **Audio track switching:** the AUDIO key cycles through the tracks with an on-screen label. It works during
