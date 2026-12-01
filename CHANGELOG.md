@@ -1,0 +1,96 @@
+# Changelog
+
+What was found or added, by date, oldest first. Details are in the linked docs and the git log. Method and tooling
+only: no firmware, keys, binaries or decrypted Panasonic source are ever added to this repo.
+
+## 2026-11-23
+
+- First release: the custom firmware recipe (region-free + telnet root shell), the RUI encryption analysis, and the
+  `libjshook` key-capture method ([METHOD.md](docs/METHOD.md), [CRYPTO.md](docs/CRYPTO.md)).
+
+## 2026-11-25
+
+- A recoverable platform and a live-edit loop ([HARDENING.md](docs/HARDENING.md)).
+- The view-based UI architecture ([UI-ARCHITECTURE.md](docs/UI-ARCHITECTURE.md)).
+- Static per-file key derivation ([CRYPTO.md](docs/CRYPTO.md)).
+- A working on-screen admin panel ([ADMIN-PANEL.md](docs/ADMIN-PANEL.md)).
+
+## 2026-11-26
+
+- A custom Network Services launcher page ([NETWORK-SERVICES.md](docs/NETWORK-SERVICES.md)).
+- Native access: own armhf code on the player, calls into the closed AV libraries, and OSD plane read/write
+  ([NATIVE-ACCESS.md](docs/NATIVE-ACCESS.md)).
+- A plan for a native video player ([native-player-plan.md](docs/native-player-plan.md), now historical).
+
+## 2026-11-27
+
+- A working on-screen overlay and clock ([OVERLAY-AND-CLOCK.md](docs/OVERLAY-AND-CLOCK.md)).
+- VcAv API notes ([VCAV-API.md](docs/VCAV-API.md)).
+
+## 2026-11-28
+
+The native media player ([NATIVE-PLAYER.md](docs/NATIVE-PLAYER.md)):
+
+- Hardware 4K HDR decode via vcavsrv raw TS, with on-device ffmpeg.
+- A web remote, subtitles, and home-screen restore after 4K.
+- The "300 transfers" wall turned out to be unread server events.
+- Stutter causes fixed.
+- Remote keys via hardware breakpoints in apl_mgr, with PLAY hidden from it using ptrace.
+- **Lossless HDMI bitstream** (TrueHD/Atmos, DTS-HD MA).
+- NAS over SMB2/3 (own FUSE client), an OSD info panel, and AAC → DD 5.1.
+
+## 2026-11-29
+
+Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
+
+- In-session seeks and audio switches: no new session and no HDMI change.
+- The Matroska `setts` PTS fix, and A/V-aligned seeks.
+- HE-AAC → AC-3.
+- 24p output at 24 pictures/s.
+- Bitmap subtitles (PGS/DVD) on the POP-UP MENU key.
+- Front-panel PLAY + timecode.
+- Resume store.
+- Boot auto-load from a `/work` bundle.
+- A home-screen "Media" tile.
+- The `/conf` storage lesson.
+- Hardware MPEG-4 ASP (DivX/Xvid) through a patched vcavsrv.
+- Supported-formats table ([SUPPORTED-FORMATS.md](docs/SUPPORTED-FORMATS.md)).
+- Screenshots ([SCREENSHOTS.md](docs/SCREENSHOTS.md)).
+- Evening: **HDMI mode set before PLAY**, as the disc player does it. Launch to picture went from ~25 s to 13-17 s,
+  and the warm-up restart is now only a fallback ([HD-ROUTE-AND-24P.md](docs/HD-ROUTE-AND-24P.md) §2).
+- Night:
+  - Lossless becomes automatic when the Setup says Bitstream (read-only key-store read).
+  - Subtitle delay nudge.
+  - The SMB client gets a pipelined read-ahead ring.
+  - `wifisteer` moves the Wi-Fi to 5 GHz.
+
+## 2026-11-30
+
+- **HD route ([HD-ROUTE-AND-24P.md](docs/HD-ROUTE-AND-24P.md)):**
+  - ≤ 1080p SDR films use the DIVX route again, per file, with `vcavsrv`'s audio reports retyped for that route.
+    The home is never torn down, and 1920x1040 films keep 24p.
+  - HDR (read from the HEVC SPS), hardware MPEG-4 and lossless + 24p builds stay on 4KOTT. The lossless + 24p builds
+    showed a black picture on the DIVX route.
+- **Music player ([MUSIC-PLAYER.md](docs/MUSIC-PLAYER.md)):**
+  - Album grid, artists, now playing, queue, shuffle and repeat, on the TV and the web.
+  - Audio-only output via a black still on the HD route, or via libavd's jukebox (opt-in, not yet verified by ear).
+  - The library index is saved in flash, and only Rescan scans.
+- **Media chooser:** Video Player and Music Player share one look in the admin panel and the web remote.
+- **Read-ahead buffer** `ub820buf`: 96 MB, memory-guarded.
+- **NAS:** NFS v3 by default, SMB per server or as a fallback, and an `nfsls` export lister.
+- **HOME-stop hang fixed:** `vcavsrv` no longer inherits the input pipe.
+- **Memory and diagnostics ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md)):**
+  - The boot bundle is linked from flash instead of copied to RAM (−23 MB).
+  - The Prime Video crash was traced to the console log level: a quieter console exposed a decoder race in
+    Panasonic's code. The change was reverted the same day.
+  - The `exception-trace` serial spam is silenced.
+  - A live kernel-log stream, `kdiag.sh` and a health watcher ([examples/diag/](examples/diag/README.md)).
+- Not published (see README): the Wi-Fi regulatory-domain work, firmware image builds, and the kernel-module ioctl
+  tracer.
+
+## 2026-12-01
+
+- `ub820play --vf`: if HDMI has not switched 7 s after the format report, the format is reported again, and the wait
+  is up to 14 s in all. A second film started right after another had played on the old mode with no picture.
+- This repo: brought up to date with the work above; a changelog (this file), a docs index in the README, and stale
+  claims corrected in place.

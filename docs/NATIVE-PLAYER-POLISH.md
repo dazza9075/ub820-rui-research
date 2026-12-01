@@ -5,7 +5,7 @@ Method notes for the second day of the native player ([NATIVE-PLAYER.md](NATIVE-
 
 Tags: **[C]** = measured on the device or read in code, **[I]** = inferred, **[PC]** = tested on the PC only.
 
-> **Superseded in part (2026-11-30 to 2026-12-01).** The warm-up start (§3) is now a fallback only: the HDMI mode is
+> **Superseded in part (2026-11-29 evening to 2026-12-01).** The warm-up start (§3) is now a fallback only: the HDMI mode is
 > set before PLAY, as the disc player does it, with a retry since 2026-12-01 ([HD-ROUTE-AND-24P.md](HD-ROUTE-AND-24P.md)
 > §2). The boot loader (§12) now links the bundle from flash instead of copying it to RAM
 > ([DIAGNOSTICS.md](DIAGNOSTICS.md) §1). The lossless switch is now automatic when the Setup says Bitstream.
@@ -66,7 +66,7 @@ The vcavsrv session, the MOC route and the HDMI mode are all kept.
 
 ## 3. Start: warm-up session hidden behind an opaque loading screen [C]
 
-*Since 2026-11-30 this runs only when the HDMI preset did not reach 4K24P (`UB820_WARMUP=auto`). See
+*Since 2026-11-29 (evening) this runs only when the HDMI preset did not reach 4K24P (`UB820_WARMUP=auto`). See
 [HD-ROUTE-AND-24P.md](HD-ROUTE-AND-24P.md) §2.*
 
 **Problem.** The session's first picture makes vcavsrv report the film's format, and mocserver switches HDMI

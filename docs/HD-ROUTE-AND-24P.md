@@ -1,4 +1,4 @@
-# Native player: HD route, 24p HDMI preset and lossless routing (2026-11-30 to 2026-12-01)
+# Native player: HD route, 24p HDMI preset and lossless routing (2026-11-29 to 2026-12-01)
 
 This follows [NATIVE-PLAYER.md](NATIVE-PLAYER.md) and [NATIVE-PLAYER-POLISH.md](NATIVE-PLAYER-POLISH.md). It covers
 the per-file choice between the two decoder routes, setting the HDMI mode before PLAY the way the disc player does,
@@ -76,7 +76,7 @@ The home stays alive under the film, so the HD route also blocks OK, LEFT and RI
 That fills the `ub820keys --block` list (8 entries, its maximum). Every other key still reaches apl_mgr: HOME makes it
 redraw the UI for up to ~1 s before our stop.
 
-## 2. HDMI mode set before PLAY (the disc player's way, 2026-11-30)
+## 2. HDMI mode set before PLAY (the disc player's way, 2026-11-29 evening)
 
 **What the disc path does [C]:** on a UHD disc, apl_bdv reports the coming title's video format
 (`VF_Pre:15 OutFormat:7 OutRate:3`) about 4 s before `AVD_Start`. mocserver switches HDMI then, and the TV re-syncs while

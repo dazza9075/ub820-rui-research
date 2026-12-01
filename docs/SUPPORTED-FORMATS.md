@@ -29,7 +29,7 @@ the player itself, the same as for a 1080p Blu-ray. The output rate follows the 
 | 29.97 rips of 24p film (telecined, 3:2 pulldown baked in) | 29.97 | 2160p60 | ❌ | judder is in the file. An opt-in detect + decimate path exists but is off by default and not checked on the TV. Get a proper 23.976 copy instead |
 | Native 1080p24 output (no upscale) | 24 | | ❌ | would need the player's Setup resolution to be changed, which we don't write |
 
-A 24p film has one black-out at the start while the TV switches to 24 Hz. Since 2026-11-30 the player sets the HDMI
+A 24p film has one black-out at the start while the TV switches to 24 Hz. Since 2026-11-29 (evening) the player sets the HDMI
 mode before PLAY, as the disc player does, so this happens behind the loading screen and the film then starts from its
 first picture. If the TV has not switched after 7 s, the mode is requested once more (2026-12-01). Seeks and audio
 switches don't cause another black-out.

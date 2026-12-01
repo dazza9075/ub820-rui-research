@@ -39,16 +39,68 @@ vendor AV/graphics stack:
 Open question on the decoded-frame format: **[`docs/decoded-frame-format-open-question.md`](docs/decoded-frame-format-open-question.md)**.
 Example tooling (no keys/binaries): **[`examples/native/`](examples/native/)**.
 
+## Native media player (status 2026-12-01)
+
+A media player of our own runs on the unit. It streams files with an on-device ffmpeg and feeds MPEG-TS to Panasonic's
+own hardware decoder through `vcavsrv`, so 4K HDR plays with no transcoding. Panasonic's own player can't play many of
+these files. Sources are in [`examples/player/`](examples/player/).
+
+| Area | What works |
+|---|---|
+| Video | H.264 and HEVC up to 4K HDR10 (up to 94 Mbps tested), MPEG-1/2, and DivX/Xvid in hardware. Older codecs are transcoded to MPEG-2 on the fly. |
+| Routes | ≤ 1080p SDR plays on the HD (DIVX) route and keeps the home screen alive; 4K, HDR and lossless 24p films use the 4KOTT route. |
+| Output | 24p films go out at 2160p24 with one picture per frame. The HDMI mode is set before PLAY, behind the loading screen, as the disc player does it. |
+| Audio | Lossless TrueHD/Atmos, DTS-HD MA and DTS:X bitstream, automatic when the Setup says Bitstream. Otherwise the original track or Dolby Digital 5.1. In-film audio switching. |
+| Subtitles | Text and bitmap (PGS/DVD), embedded or sidecar. Switched with POP-UP MENU, with a delay nudge. |
+| Control | TV remote (via hardware breakpoints in the key router), a LAN web remote, seek, pause, resume points, next episode, and front-panel time. |
+| Sources | USB, and a NAS over NFS (default) or SMB, with a 96 MB RAM read-ahead buffer and Wi-Fi steering to 5 GHz. |
+| Music | Album grid, artists, now playing, queue, shuffle and repeat, on the TV and the web; gapless. |
+| TV front end | A home-screen "Media" tile and an admin-panel chooser for Video Player and Music Player. |
+
+The full format list is in [SUPPORTED-FORMATS.md](docs/SUPPORTED-FORMATS.md). For open items, see the "Open" sections
+of each doc.
+
+## Documentation
+
+| Doc | Topic |
+|---|---|
+| [METHOD.md](docs/METHOD.md) | full walkthrough: custom firmware, key capture, UI decryption |
+| [CRYPTO.md](docs/CRYPTO.md) | the RUI module encryption and the static per-file key derivation |
+| [HARDENING.md](docs/HARDENING.md) | recoverable platform, live-edit loop, admin backend security |
+| [UI-ARCHITECTURE.md](docs/UI-ARCHITECTURE.md) | the view-based UI engine, input ownership, on-screen overlay path |
+| [ADMIN-PANEL.md](docs/ADMIN-PANEL.md) | the on-screen admin panel, and the media library in it |
+| [NETWORK-SERVICES.md](docs/NETWORK-SERVICES.md) | custom Network Services page, app launch, toggle |
+| [NATIVE-ACCESS.md](docs/NATIVE-ACCESS.md) | own armhf code, vendor library calls, OSD plane read/write, video pipeline |
+| [decoded-frame-format-open-question.md](docs/decoded-frame-format-open-question.md) | open question: the decoded-frame format |
+| [OVERLAY-AND-CLOCK.md](docs/OVERLAY-AND-CLOCK.md) | a working on-screen overlay and clock |
+| [VCAV-API.md](docs/VCAV-API.md) | the VcAv (vcavsrv) client API |
+| [native-player-plan.md](docs/native-player-plan.md) | the original player plan (historical) |
+| [NATIVE-PLAYER.md](docs/NATIVE-PLAYER.md) | **the native media player: overview, architecture, files** |
+| [NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md) | 2026-11-29: in-session seek, PTS fix, 24p, front panel, resume, boot auto-load, home tile |
+| [HD-ROUTE-AND-24P.md](docs/HD-ROUTE-AND-24P.md) | 2026-11-29 to 12-01: HD/4KOTT route per file, HDMI mode preset and retry, lossless routing |
+| [MUSIC-PLAYER.md](docs/MUSIC-PLAYER.md) | 2026-11-30: the music player, jukebox audio path, library index |
+| [DIAGNOSTICS.md](docs/DIAGNOSTICS.md) | 2026-11-30: memory footprint, the Prime Video crash, kernel-log tools |
+| [SUPPORTED-FORMATS.md](docs/SUPPORTED-FORMATS.md) | supported formats at a glance |
+| [SCREENSHOTS.md](docs/SCREENSHOTS.md) | TV and web remote screenshots |
+| [CHANGELOG.md](CHANGELOG.md) | what changed, by date |
+
 ## Repo layout
-- `src/libjshook.c` — LD_PRELOAD interposer: logs AES key/iv/passphrase when `AjaxCeplay` decrypts
+- `src/libjshook.c`: LD_PRELOAD interposer that logs the AES key/iv/passphrase when `AjaxCeplay` decrypts
   (comm-gated, raw-syscall I/O, fail-safe). `*_memcpy_variant.c` also hooks the `setKey` memcpy.
-- `src/bindmount.c` — tiny `mount(MS_BIND)` helper (busybox on-device lacks bind).
-- `scripts/` — `sh820.py` (telnet shell client), `decrypt-rui.sh` (openssl AES-128-CBC), ELF/Thumb
-  analysis helpers (`plt2.py`, etc.).
-- `ghidra_scripts/` — headless decompile scripts used to locate the crypto (`CipherKey`, `setKey`).
-- `firmware-recipes/` — the shell additions we inject (telnet supervisor + startrc hook). The
-  region-free patches, busybox binary, and repack tool come from upstream — see below.
-- `docs/` — METHOD.md (full walkthrough), CRYPTO.md (the RUI scheme), HARDENING.md (recoverable platform + live-edit loop + admin backend), UI-ARCHITECTURE.md (view-based UI + on-screen overlay findings).
+- `src/bindmount.c`: a tiny `mount(MS_BIND)` helper (the on-device busybox lacks bind). `src/aesrui.c`: a static
+  encryptor for engine modules (admin panel backend).
+- `scripts/`: `sh820.py` (telnet shell client), `decrypt-rui.sh` (openssl AES-128-CBC), ELF/Thumb analysis helpers
+  (`plt2.py`, etc.).
+- `ghidra_scripts/`: headless decompile scripts used to locate the crypto (`CipherKey`, `setKey`).
+- `firmware-recipes/`: the shell additions we inject (telnet supervisor + startrc hook). The region-free patches,
+  busybox binary and repack tool come from upstream (see below).
+- `tools/ns-redirect.sh`: the persistent Network Services redirect toggle.
+- `examples/native/`: native-access examples (vendor library calls, OSD plane, probes, the player skeleton).
+- `examples/player/`: the native media player: player, launcher, subtitle/OSD overlay, key daemon, web remote, music
+  backend, read-ahead buffer, NAS clients, boot loader and build scripts.
+- `examples/diag/`: PC-side kernel-log stream, SysRq reports and health watcher.
+- `examples/hbclock/`, `examples/*.js`, `examples/launch-helper.sh`: overlay clock and Network Services examples.
+- `docs/`: see the table above.
 
 ## Reproduce on your own device
 1. Get the repack toolchain: **WeebDataHoarder/pana-fw** (has the A8640EU firmware AES key +
@@ -61,45 +113,18 @@ Example tooling (no keys/binaries): **[`examples/native/`](examples/native/)**.
 4. Flash, boot, navigate every menu/app/disc. Pull `/tmp/jshook.log`, then
    `decrypt-rui.sh <enc.js> <keyhex>` (IV = 32 zero hex) to recover each module.
 
-## History / changes
-Oldest first. Details are in the linked docs and the git log.
-- **2026-11-23:** first release. Custom firmware recipe (region-free + telnet root shell), the RUI encryption
-  analysis, and the `libjshook` key-capture method.
-- **2026-11-25:** recoverable platform and live-edit loop (HARDENING), the view-based UI architecture, static per-file
-  key derivation (CRYPTO), and a working on-screen admin panel.
-- **2026-11-26:** custom Network Services launcher page. Native access: own armhf code on the player, calls into
-  the closed AV libraries, OSD plane read/write. Plan for a native video player.
-- **2026-11-27:** a working on-screen overlay and clock, and VcAv API notes.
-- **2026-11-28:** the native media player. Hardware 4K HDR decode via vcavsrv raw TS, with on-device ffmpeg, a web
-  remote, subtitles and a home-screen restore. The "300 transfers" wall was unread server events. Stutter causes
-  fixed. Remote keys via hardware breakpoints in apl_mgr (PLAY hidden with ptrace). **Lossless HDMI bitstream**
-  (TrueHD/Atmos, DTS-HD MA). NAS (SMB2/3 FUSE), OSD info panel, AAC → DD 5.1.
-- **2026-11-29** ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
-  - In-session restart for seeks and audio switches: no new session and no HDMI change; the picture is back in ~3.7 s.
-  - Matroska `setts` PTS fix: ffmpeg 7.1 overwrote PTS with DTS, which gave 18 fps.
-  - `-noaccurate_seek` A/V alignment; HE-AAC → AC-3.
-  - Warm-up start hidden behind an opaque OSD loading screen, with a fast plane-7 re-check and a video mute.
-  - 24p output at 24 pictures/s (libavd out-mode shim). Lossless bitstream kept across seeks.
-  - Bitmap subtitles (PGS/DVD). The subtitle key is on POP-UP MENU (0x150), because the remote has no SUBTITLE key.
-  - Front panel shows PLAY + a running timecode.
-  - Resume store: at most 4 entries; a play under 60 s keeps the old entry, past 95 % drops it.
-  - Boot auto-load from a `/work` bundle (MANIFEST md5, idempotent loader, one user-tweaks line).
-  - Home-screen "Media" tile in place of Home Network, via a `require()` wrap of `pm_ex.getItemInfo`.
-  - Lesson: `/conf` is a 1.5 MB jffs2 shared with the firmware and refuses writes at ~240 KB "free". Never keep
-    backups there.
-  - Pulldown (telecined 29.97 rip) detection + decimate path, off by default.
+## History
+Dated changes are in **[CHANGELOG.md](CHANGELOG.md)**. The git log has the details.
 
 ## Credits / upstream
-- `WeebDataHoarder/pana-fw` — firmware decrypt/repack + region-free preset (the foundation).
-- This repo adds: the telnet shell recipe, the RUI-encryption analysis, and the key-capture method.
+- [`WeebDataHoarder/pana-fw`](https://github.com/WeebDataHoarder/pana-fw): firmware decrypt/repack and the
+  region-free preset (the foundation).
+- This repo adds:
+  - the telnet shell recipe, the RUI-encryption analysis and the key-capture method;
+  - the admin panel and Network Services work;
+  - native access to the AV stack, and the native media and music player built on it.
 
 ## License
 Original code here is MIT (see LICENSE). Panasonic trademarks/firmware are not included and remain
-Panasonic's property.
-
-- [docs/NETWORK-SERVICES.md](docs/NETWORK-SERVICES.md) — custom Network Services page + app launch + toggle.
-
-- [docs/NATIVE-PLAYER.md](docs/NATIVE-PLAYER.md) — **a working native media player**: hardware 4K HDR decode via vcavsrv raw-TS, on-device static ffmpeg, audio/subtitles, web + on-screen remote (sources in `examples/player/`)
-- [docs/NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md) — 2026-11-29 player work: in-session seek/audio switch, warm-up start, PTS fix, 24p, front panel, resume, boot auto-load, home tile, `/conf` lesson
-- [docs/SCREENSHOTS.md](docs/SCREENSHOTS.md) — **screenshots**: home Media tile, Media Library, resume, search, admin menu, PLAYBACK INFO panel, web remote and NAS settings
-- [docs/SUPPORTED-FORMATS.md](docs/SUPPORTED-FORMATS.md) — **supported formats at a glance**: resolutions, frame rates / HDMI output, HDR, video and audio codecs, subtitles, containers (working / should work / doesn't work)
+Panasonic's property. `examples/player/zlib/` is a subset of zlib (zlib license) and `examples/player/stb_truetype.h`
+is from the stb libraries (public domain / MIT); both keep their own notices.

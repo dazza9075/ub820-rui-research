@@ -7,7 +7,7 @@ inline. Method and tooling only: no Panasonic binaries, keys or firmware in this
 
 - **2026-11-29, [NATIVE-PLAYER-POLISH.md](NATIVE-PLAYER-POLISH.md):** in-session seek and audio switch, the Matroska PTS
   fix, 24p at 24 pictures/s, front-panel PLAY + counter, resume store, boot auto-load and a home-screen "Media" tile.
-- **2026-11-30 to 12-01, [HD-ROUTE-AND-24P.md](HD-ROUTE-AND-24P.md):** a per-file HD (DIVX) or 4KOTT route, the HDMI mode
+- **2026-11-29 evening to 12-01, [HD-ROUTE-AND-24P.md](HD-ROUTE-AND-24P.md):** a per-file HD (DIVX) or 4KOTT route, the HDMI mode
   set before PLAY (and its 2026-12-01 retry), automatic lossless, and lossless + 24p films kept on 4KOTT.
 - **2026-11-30, [MUSIC-PLAYER.md](MUSIC-PLAYER.md):** the music player, its library index and the audio-only jukebox.
 - **2026-11-30, [DIAGNOSTICS.md](DIAGNOSTICS.md):** the memory footprint (bundle linked from flash), the Prime Video
