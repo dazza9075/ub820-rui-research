@@ -10,11 +10,13 @@ binaries (`omplayer`, `vcavsrv`, `mocserver`) and the vendor libs. **Live playba
 it needs the user present to confirm video on the output plane (I can't read the HW‑mixed output).
 
 ## Pipeline (confirmed)
-```
+
+```text
 container ──(demux)──► HEVC/H264 ES ──► decoder input ──► Hantro G2 (/dev/hantrodec) ──► DTRC refs
         ──► VPE (decompress+scale) ──► VOC output buffer ──► VOC compositor ──► HDMI
 audio ──(demux)──► AC3/DTS/TrueHD/PCM ──► decode/passthrough ──► HDMI/eARC
 ```
+
 HW video codecs: **H264 / HEVC / VP9 / MPEG‑2** (no AV1). Audio: AC3/EAC3/AAC native; DTS/TrueHD are
 disc‑only in the stock path (would need the libavio CT_DTS producer — separate effort). optee=0 ⇒ clear
 content is unprotected in memory.
@@ -22,6 +24,7 @@ content is unprotected in memory.
 ## Three routes (easiest → most control)
 
 ### Route A — VcAv (feed the stock decode server) — RECOMMENDED for a first player
+
 `omplayer` uses this. The library `libvcavif.so.0` is a thin client to the **`vcavsrv`** daemon (UNIX
 socket `/tmp/vcavsrv`; vcavsrv forks on demand), which does all the AVD/AVIO/MOC decode+plane work.
 API (cribbed from omplayer):
@@ -39,8 +42,10 @@ Pros: minimal code; vcavsrv handles decode, plane, clock, HDMI. Cons: inherits v
 gating, DRM hooks); need to match its expected stream type.
 
 ### Route B — direct AVD_* (in‑process decode, full control)
+
 Replicate what vcavsrv/mocserver do, in our own process (all exports present in `libavd.so`):
-```
+
+```text
 AVD_Init / AVD_InitFS                      (once)
 AVD_Open(ctx, chID, typeMask)              (typeMask bit: video=1, audio=2, PG=4, …)
 AVD_Resource_Alloc(...)
@@ -53,16 +58,19 @@ AVD_Start(...) ; AVD_Play(...)
 loop: write() ES to /dev/dtv/videoN , paced by AVD_GetRestBuff(ch,&free) ; AVD_SendPCR(ch, pcr)
 teardown: AVD_Stop ; AVD_Resource_Free ; AVD_Close ; AVIO_UP_Close
 ```
+
 Pros: no policy middleware; we choose codec/geometry. Cons: must get the config structs right
 (AVD_SetVideoCodecInf, AVD_SetVideoOutMode) — more RE; higher crash risk during bring‑up.
 
 ### Route C — direct /dev/hantrodec (public Hantro G2 API)
+
 `libavd` opens `/dev/hantrodec` and issues standard Hantro ioctls. The Hantro G2 register/ioctl interface
 is public (mainline `hantro` V4L2 driver, ffmpeg/VSI). Most work, but no vendor middleware at all. Frame
 memory still via ucdd/exmem; getting frames to the plane still needs the VOC path (Route B's AVIO/MOC).
 Flagged as a longer‑term spike.
 
 ## Recommended architecture for a practical homebrew player
+
 1. **Demux + software audio with ffmpeg/libav**, cross‑compiled with zig (`zig cc -target
    arm-linux-gnueabihf.2.20`). libavformat/libavcodec are portable C and build fine; this gives us
    container parsing (mp4/mkv/ts) and software audio decode (incl. **DTS→PCM**, cheap on the CPU).
@@ -73,6 +81,7 @@ Flagged as a longer‑term spike.
 4. **A/V sync**: feed PCR/STC (`AVD_SendPCR`, `AVD_BindSync`) from the demuxer timestamps.
 
 ## Build notes / gotchas (confirmed)
+
 - Toolchain: zig, `-target arm-linux-gnueabihf.2.20`. Log with `write(2)` only (stdout/stderr globals crash
   at load on ld‑2.20). `mmap64` for >2 GB phys.
 - `AVIO_UP_Open` is refcounted, **max 7** — always balance with `AVIO_UP_Close` or you corrupt the mixer
@@ -80,6 +89,7 @@ Flagged as a longer‑term spike.
 - Device drive: `ssh … /bin/busybox ash -s < script`; push via base64; recover with POWEROFF/POWERON.
 
 ## Milestones (live steps marked PARKED — need user to watch the output)
+
 1. [done, static] Full decode API mapped (VcAv + AVD_*).
 2. [buildable now] Skeleton VcAv player that opens a stream, feeds a raw HEVC/H264 ES file, ctrl‑starts.
    See [`examples/native/player_skeleton.c`](../examples/native/player_skeleton.c).

@@ -82,6 +82,7 @@ fd**, i.e. events that the server pushes): `0x4004d604`, `0x4004d605`, `0x4008d7
 `VcavCalcChunkListContentInfo`) [C].
 
 ### Name → type table (`VcavNameToType`, .data.rel.ro 0x2a101c50) [C]
+
 | type | name | vcavsrv class (table @0x1d090) |
 |---|---|---|
 | 0‑5 | `/dev/dtv/audio0` … `audio5` | 0 = audio (vc_audio.c) |
@@ -127,6 +128,7 @@ an audio handle too. [I] that the stream path needs TDAV (stream code has `set_t
 Names come from omplayer's own error strings. omplayer's labels are partly inconsistent (see 0x8004d606).
 
 ### VIDEO (class 1; server `video_control`/`video_setproperty` @0x181fc) [C]
+
 | cmd | size | name | server behaviour |
 |---|---|---|---|
 | 0x8054d601 | 0x54 | VIDEO_IOCOPENQRY | `arg[0]=arg[2]` (returns the requested unit no.); `vmode=arg[3]` @0x1831c |
@@ -151,6 +153,7 @@ VIDEO_IOCCONTROL sub-commands (low byte of `cmd`) [C table @0x182fc + main @0x12
 | 8 | no-op | |
 
 ### STREAM (class 2; `vcav_stream_ioctl` @0x1a4d4) [C unless noted]
+
 | cmd | size | omplayer name | server behaviour |
 |---|---|---|---|
 | 0x4004d601 | 0x48 | STREAM_IOCOPENQRY | returns `arg[0]=1` (→ open `stream1`) @0x1aae4 |
@@ -168,7 +171,7 @@ VIDEO_IOCCONTROL sub-commands (low byte of `cmd`) [C table @0x182fc + main @0x12
 The names are the same for every codec. **The codec is NOT in the open name.** It goes in the VIDEO property
 byte +0x11.
 
-```
+```text
 VcAvConnect(10);                                   // @0x24852
 // video (mmf_video_open @0x118d6c)
 v0 = VcAvOpen("/dev/dtv/video0", 0x80002);         // @0x118da2
@@ -203,6 +206,7 @@ struct), and the chunk sizes must sum to exactly `len`** (`len == [0x30388+0x124
 [C, omplayer `driver_write_es` @0x11c07c→0x11c08e does exactly SETCHUNKLIST then VcAvWrite].
 
 ChunkList (client view; server copy/parse @0x1a596‑0x1a6a8, client serialiser @0x2a0f1080/`VcavCalcChunkListContentInfo`):
+
 | off | field | evidence |
 |---|---|---|
 | +0x00 | u32 flags: low nibble = chunk type (1 simple, 3 simple‑alt, 4 with‑header, 2 mp4/two arrays); **bit 8** = header‑chunk count at +0x19 is valid (omplayer ORs 0x100) | [C] |
@@ -249,6 +253,7 @@ as vcavsrv reads it (start @0x12dbc, do_avd_start @0x17208, setprop @0x1822a):
 | +0x30.. | 0 / misc | |
 
 **vcav video codec → AVD codec enum** (`get_avd_video_codec` @0x16d94, tbb @0x16da0) [C]:
+
 | vcav (+0x11) | log string | AVD enum |
 |---|---|---|
 | 0 | VIDEO_CODEC_MPEG2 | 1 |
@@ -264,6 +269,7 @@ audio codec names are unknown. The audio fs (Hz → enum, 0x164f8) is [C]: 8000�
 16000→0xd, 22050→0xc, 24000→0xb, 32000→0xa, 44100→9, 48000→8, 64000→7, 88200→6, 96000→5.
 
 ### Route B: AVD_Start config (do_avd_start @0x17208) [C layout, I semantics]
+
 `AVD_Start(h, A, AUD, VID, X0, X1, 0, mask?, 0, X2)`: 10 args @0x173b2‑0x173d0 (r0‑r3 + 6 on the stack:
 `[sp]=sp+0xe0`(0x40 zero), `[sp+4]=sp+0x38`, `[sp+8]=0`, `[sp+0xc]=1/6`, `[sp+0x10]=0`, `[sp+0x14]=sp+0x24`).
 - VID (0x20): +0 u16 video PID; +4 AVD codec (table above); +8 size class (0/1 NTSC‑SD, 2/3 PAL‑SD,
@@ -284,7 +290,7 @@ stock caller** (apl_bdv uses `AVD_SetVideoOutModeSelect`). Layout unknown and no
 
 ## 7. Recommended Route‑A start sequence (video-only raw ES)
 
-```
+```text
 VcAvConnect(10)
 VcAvCtrl(11); VcAvCtrl(6)                       // full-screen mode + resume + open TDAV/jukebox
 open video (§4, OPENQRY mode=2) → wait AVAILABLE → VIDEO_IOCCONTROL{1}
@@ -297,10 +303,12 @@ STREAM_IOCPLAY (0x8004d606, 0x80 bytes, byte0=2); STREAM_IOCSTATCHUNK (8)
 loop SETCHUNKLIST + VcAvWrite
 teardown: VIDEO_IOCCONTROL{1}; funcR(s,0xd608); VcAvClose(s); VcAvClose(v); VcAvCtrl(5); VcAvCtrl(1); VcAvDelete()
 ```
+
 Ordering source: omplayer `mmf_play` @0x11838c does video play → audio play → stream play in one function [C].
 The prebuffer-before-play order, and the final `Ctrl(1)` to restore boot state (`susp=0`), are my choices [I].
 
 ## 8. Still unknown
+
 - Chunk PTS units and timebase (90 kHz assumed), and the exact meaning of chunk types 1 vs 3, and of stream types 3 vs 4 vs 5.
 - Whether vcavsrv's rtsc path needs SPS/PPS(/VPS) as separate header chunks (bit 8 / +0x19), or accepts them inline in the first AU.
 - What `0x8004d606`'s 0x80-byte arg holds beyond byte0=2.

@@ -16,11 +16,13 @@ inline. Method and tooling only: no Panasonic binaries, keys or firmware in this
   buffer, NFS, Wi-Fi steering and the HOME-stop hang fix.
 
 ## Architecture
+
 ```text
 USB / NAS file → ffmpeg (static, armv7, on the player) → MPEG-TS (PCR, video PID 0x1011, audio 0x1100+i)
         → ub820buf (RAM read-ahead, since 2026-11-30)
         → ub820play (stdin) → libvcavif → vcavsrv (Panasonic VieraCast A/V server) → libavd → HW decoder
 ```
+
 - **vcavsrv stream type 0 (raw 188-byte TS).** Type 0 is the only path that runs long. vcavsrv's own chunk/PES path (type 2) halts after 300 pictures.
 - **MOC routing** (libmoc over RPC to mocserver) makes the decoder visible:
   - 4K: play mode 8 + SW_VIDEODL (0x13) = the "4KOTT" use case. apl_mgr tears down the home UI. Every file used it from 2026-11-28 to 2026-11-30.
@@ -38,6 +40,7 @@ USB / NAS file → ffmpeg (static, armv7, on the player) → MPEG-TS (PCR, video
 - **Pacing:** keep the PCR written no more than a few seconds ahead of the server's elapsed clock (ioctl 0x4004d610). VcAvWrite retries -ENOSPC forever, so never let it block.
 
 ## Smooth playback: what caused the periodic stutter (2026-11-28)
+
 Measured with a decoder-clock log (`UB820_ELLOG`). A stall shows up as the elapsed clock freezing for 0.2–0.4 s and then catching up.
 1. **Large writes:** 1 MiB writes with up to 2 in flight are smoother than 4 MiB.
 2. **ffmpeg sharing the decoder's CPUs while it transcodes audio.** The same TS from RAM was clean; with any ffmpeg transcode running alongside, it stalled every ~5 s.
@@ -51,6 +54,7 @@ Measured with a decoder-clock log (`UB820_ELLOG`). A stall shows up as the elaps
    - Black Hawk Down: audio at 0 s, video at 1.36 s, which froze the picture for 1.2 s.
 
 ## Remote control during playback
+
 The 4KOTT route tears down the home UI, so no app gets the remote's keys. Every key source ends in one router inside apl_mgr: IR (`/dev/dtvrec/rmcd`), CEC and LAN.
 - `examples/player/ub820keys.c` opens a **perf hardware breakpoint** (`PERF_TYPE_BREAKPOINT`, execute) on that router instruction in every apl_mgr thread.
 - At each hit it reads the key code from apl_mgr's memory (`/proc/<pid>/mem`) and maps it to player commands.
@@ -67,6 +71,7 @@ The 4KOTT route tears down the home UI, so no app gets the remote's keys. Every 
 - `subovl --osd` shows "Paused" while paused. The launcher always runs subovl, pinned to CPU 2.
 
 ## Lossless audio: why it came out as stereo PCM
+
 mocserver (its AVIOLIB code) decides bitstream vs PCM and the channel count per output, from the stream attributes the player reports.
 - vcavsrv reports only fs and a coding type: AC-3 → Dolby, E-AC-3 → its own value, **everything else → PCM**. It sends no channel layout.
 - So DTS-HD MA and TrueHD are announced as PCM with no layout, and every output becomes a 2-channel downmix.
@@ -127,6 +132,7 @@ Build: `zig cc -target arm-linux-gnueabihf.2.20 -O2 -s X.c -o X -ldl` (subovl al
 - ffmpeg: static musl build (`zig cc -target arm-linux-musleabihf -mcpu=cortex_a7`), ~4.9 MB, with demuxers + parsers + bsfs, software decoders for legacy codecs, the mpeg2video/ac3 encoders and subtitle codecs.
 
 ## Format compatibility (tested)
+
 - **Video, hardware decode:** MPEG-1/2, H.264 (to 4K), HEVC Main10 4K HDR10/HDR10+ (tiles, B-pyramid).
 - **Video, hardware decode via a patched `vcavsrv` (2026-11-29):** MPEG-4 ASP (DivX 4-6/Xvid), SD to 1080p. ffmpeg-encoded streams with B-frames still go the software way.
 - **Video, software → MPEG-2 on the fly:** MS-MPEG4v3 (DivX 3), FLV1, MJPEG, Theora (SD fine, 720p ≈ real time).

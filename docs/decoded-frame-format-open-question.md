@@ -15,7 +15,7 @@ and poses the open question.
 
 ## The pipeline (confirmed by disasm of `libavio`/`libavd` + live `/proc/<pid>/maps`)
 
-```
+```text
 HEVC ES  ──►  Hantro G2 (/dev/hantrodec)  ──►  DTRC‑compressed reference frames (proprietary)
                                                      │
                                           VPE post‑processor (decompress + scale/convert)

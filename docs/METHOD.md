@@ -19,6 +19,7 @@
    dedupe the key windows, and brute-match them against the encrypted `.js` with `decrypt-rui.sh`.
 
 ## Hard-won gotchas
+
 - Always flash with **Quick Start OFF** (warm-resume hung a post-flash boot once → brick; recovered
   via power-drain + a higher-version stock image on a 1GB stick, rear port).
 - `apl_acemgr` does **not** cleanly respawn `AjaxCeplay` if you kill it, and halting it mid-startup

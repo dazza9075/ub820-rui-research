@@ -12,6 +12,7 @@ protected — and how to recover **your own** UI source on **your own** device.
 > research / interoperability / repair on your own device.
 
 ## What's been figured out
+
 - The `.FRM` firmware is whole-file **AES-encrypted but not signed**, so repacked images flash and
   boot. (Firmware crypto + a region-free preset come from the upstream `pana-fw` project.)
 - A minimal custom firmware adds a **busybox `telnetd` root shell** (port 23) and keeps region-free.
@@ -24,6 +25,7 @@ protected — and how to recover **your own** UI source on **your own** device.
   Navigate the menus and you capture the key stream; decrypt your UI source offline.
 
 ## Native code & display control (2026-11)
+
 With a root shell, you can run your **own compiled `armhf` code** on the player and drive the closed
 vendor AV/graphics stack:
 - **Call the closed vendor libraries** from your own binary (`dlopen`/`dlsym` + signatures cribbed from
@@ -85,6 +87,7 @@ of each doc.
 | [CHANGELOG.md](CHANGELOG.md) | what changed, by date |
 
 ## Repo layout
+
 - `src/libjshook.c`: LD_PRELOAD interposer that logs the AES key/iv/passphrase when `AjaxCeplay` decrypts
   (comm-gated, raw-syscall I/O, fail-safe). `*_memcpy_variant.c` also hooks the `setKey` memcpy.
 - `src/bindmount.c`: a tiny `mount(MS_BIND)` helper (the on-device busybox lacks bind). `src/aesrui.c`: a static
@@ -103,6 +106,7 @@ of each doc.
 - `docs/`: see the table above.
 
 ## Reproduce on your own device
+
 1. Get the repack toolchain: **WeebDataHoarder/pana-fw** (has the A8640EU firmware AES key +
    region-free preset). Build a static ARM `busybox` (busybox.net).
 2. Build firmware = region-free preset + busybox + `firmware-recipes/` (telnet). Flash it
@@ -114,9 +118,11 @@ of each doc.
    `decrypt-rui.sh <enc.js> <keyhex>` (IV = 32 zero hex) to recover each module.
 
 ## History
+
 Dated changes are in **[CHANGELOG.md](CHANGELOG.md)**. The git log has the details.
 
 ## Credits / upstream
+
 - [`WeebDataHoarder/pana-fw`](https://github.com/WeebDataHoarder/pana-fw): firmware decrypt/repack and the
   region-free preset (the foundation).
 - This repo adds:
@@ -125,6 +131,7 @@ Dated changes are in **[CHANGELOG.md](CHANGELOG.md)**. The git log has the detai
   - native access to the AV stack, and the native media and music player built on it.
 
 ## License
+
 Original code here is MIT (see LICENSE). Panasonic trademarks/firmware are not included and remain
 Panasonic's property. `examples/player/zlib/` is a subset of zlib (zlib license) and `examples/player/stb_truetype.h`
 is from the stb libraries (public domain / MIT); both keep their own notices.

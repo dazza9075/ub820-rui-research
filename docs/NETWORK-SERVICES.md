@@ -13,7 +13,7 @@ The "Network Services" tile launches the **VieraConnect** web portal, rendered b
 **AjaxCeplay** engine (`VCAjaxCeplay`, a WebKit/V8-based app framework — *not* a plain HTML browser).
 The portal's entry page is a JavaScript "home-screen" app fetched from a URL named in a config file:
 
-```
+```text
 /usr2/dtvrec/data/vc/default_url_<region>.vieraconnect    # e.g. default_url_eu.vieraconnect
   initurl   https://bd-<region>.vieraconnect.<tld>/data/home-screen.js   # the entry page
   localurl  file:///usr/dtvrec/data/vcdemo/demo/home-screen.js           # local fallback (often absent)

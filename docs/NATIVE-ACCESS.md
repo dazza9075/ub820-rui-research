@@ -34,10 +34,12 @@ No keys, firmware, or vendor binaries are included here.
 ## 1. Toolchain
 
 Cross‑compile with **zig** — it matches the device exactly (hard‑float armhf, glibc 2.20):
-```
+
+```text
 zig cc -target arm-linux-gnueabihf.2.20 x.c -o x -ldl
 # ELF flags 0x5000400 (hard-float ABI), interp /lib/ld-linux-armhf.so.3 — byte-exact with the device
 ```
+
 Distro ARM cross‑gccs are typically **soft‑float and/or missing a sysroot**; don't fight them, use zig.
 
 **Loader gotcha (important):** on this device's old `ld-2.20`, a binary that references the libc
@@ -77,6 +79,7 @@ video memory**. So ownership of the AV pipeline is enforced only by userspace co
   (stride 7680), hardware‑scaled to the 4K HDMI output.
 
 ### Writing pixels directly (works)
+
 The OSD plane VRAM lives in physical DRAM reachable via `/dev/exmem` (`mmap` only — these mem‑driver nodes
 do **not** support `read()`/`dd`). `mmap` the plane's current physical buffer and write ARGB8888; it shows
 immediately because it's the scanned‑out buffer, and persists until the compositor next repaints (it's
@@ -85,6 +88,7 @@ damage‑based). **Plane buffers are re‑allocated on every UI transition — a
 is 32‑bit).
 
 ### Reading pixels (works)
+
 `mmap` the plane read‑only, dump the bytes, and interpret ARGB32 little‑endian (byte order B,G,R,A) → RGB.
 This yields exact screenshots of whatever OSD is on screen. The UI plane is double‑buffered — capture both
 halves and use the one holding the current frame.
@@ -103,7 +107,6 @@ self‑heals.)
 > **Update 2026-11-27:** solved. Plane 7 is the live UI plane and `Set_Addr` takes bus addresses
 > (phys − 0xC0000000). Working overlay + persistent clock: [OVERLAY-AND-CLOCK.md](OVERLAY-AND-CLOCK.md).
 
-
 Goal: a **persistent** overlay that composites over the live UI without fighting the UI's repaints — by
 using a **free** OSD plane (LOSD0) instead of the UI's plane.
 
@@ -120,10 +123,11 @@ If you know the UniPhier/VOC mixer layer‑enable path, that's the piece that un
 
 ## 6. Video pipeline & the two format walls
 
-```
+```text
 HEVC ES → /dev/dtv/videoN → Hantro G2 (/dev/hantrodec) → DTRC-compressed refs
         → VPE (decompress + scale) → VOC output buffer → VOC compositor → HDMI
 ```
+
 Decode control is the vendor `AVD_*` / `AVIO_UP_Video_*` / `_MOC_*` families; frame addresses are published
 in an AVIO shared‑memory block and read live. Players: a file player for USB media, a separate Blu‑ray
 engine + trusted‑task cluster for AACS discs (content protection is on the **keys** and the **HDMI output

@@ -2,10 +2,10 @@
 
 `ub820play` plays a 188-byte MPEG transport stream from a file or a pipe on the UB820's own decoder. It talks to the stock `vcavsrv` decode server through `libvcavif` and routes the decoder to the screen through `libmoc`. It implements the recipe proven live on 2026-11-27 (Apollo 13 4K HDR played through):
 
-* raw TS (stream type 0);
-* 4 MiB writes;
-* MOC routing;
-* clean teardown with a home restore.
+- raw TS (stream type 0);
+- 4 MiB writes;
+- MOC routing;
+- clean teardown with a home restore.
 
 Window and OSD handling (flipwin, the alpha hole) is **not** done by the player. That is the launcher's job.
 
@@ -14,18 +14,18 @@ Source: `ub820play.c`. Background: [`docs/NATIVE-PLAYER.md`](../../docs/NATIVE-P
 
 ## Build
 
-```
+```text
 zig cc -target arm-linux-gnueabihf.2.20 -O2 -s ub820play.c -o ub820play -ldl
 ```
 
-* It builds without warnings, including with `-Wall -Wextra`.
-* The binary imports only GLIBC ≤ 2.17 symbols and uses no stdio: all logging is `write(2)`.
-* Run it with the usual library path:
+- It builds without warnings, including with `-Wall -Wextra`.
+- The binary imports only GLIBC ≤ 2.17 symbols and uses no stdio: all logging is `write(2)`.
+- Run it with the usual library path:
   `LD_LIBRARY_PATH=/usr_root/lib:/lib:/usr/lib:/usr/dtvrec/lib:/usr/local/lib`.
 
 ## Usage
 
-```
+```text
 ub820play [options] <file.ts | ->          (- = stdin)
 ```
 
@@ -70,30 +70,30 @@ ub820play [options] <file.ts | ->          (- = stdin)
 
 ## Launcher example
 
-```
+```text
 ffmpeg -i file.mkv -map 0:v:0 -map 0:a:0 -c copy -f mpegts -streamid 0:4113 -streamid 1:4352 -pcr_period 20 - \
   | ub820play --codec hevc --4k -
 ```
 
-* This gives video on 0x1011 (with PCR) and audio on 0x1100.
-* **Audio is only played for AC-3, E-AC-3, AAC and MPEG audio.** DTS, DTS-HD, TrueHD and LPCM cannot be reached through vcavsrv. The player then warns and plays video only. To keep the sound, transcode it: `-c:a eac3 -b:a 640k` (or `-c:a ac3 -b:a 640k`).
-* **The A/V mode is not verified live yet.** If a run with audio shows no picture or stalls, add `--apid none` to fall back to the proven video-only path. Better still, drop `-map 0:a:0`.
-* Extra tracks for switching: `-map 0:a:1 -streamid 2:4353` (0x1101), and so on.
-* Add `-mpegts_flags +resend_headers` if the stream may be joined mid-way.
-* A ≤ 1080p file uses `--hd` (the default) together with the launcher's alpha-hole window.
-* Wrap the launcher around this: flipwin before and after (gwin re-points plane 7 about 3 s after the use-case change), then wait for the player to exit.
-* Before starting, if no vcavsrv is running, remove a stale `/tmp/vcavsrv.alive` (as `vtest.sh` does). A crashed vcavsrv leaves it behind, and the next one then waits for ever.
+- This gives video on 0x1011 (with PCR) and audio on 0x1100.
+- **Audio is only played for AC-3, E-AC-3, AAC and MPEG audio.** DTS, DTS-HD, TrueHD and LPCM cannot be reached through vcavsrv. The player then warns and plays video only. To keep the sound, transcode it: `-c:a eac3 -b:a 640k` (or `-c:a ac3 -b:a 640k`).
+- **The A/V mode is not verified live yet.** If a run with audio shows no picture or stalls, add `--apid none` to fall back to the proven video-only path. Better still, drop `-map 0:a:0`.
+- Extra tracks for switching: `-map 0:a:1 -streamid 2:4353` (0x1101), and so on.
+- Add `-mpegts_flags +resend_headers` if the stream may be joined mid-way.
+- A ≤ 1080p file uses `--hd` (the default) together with the launcher's alpha-hole window.
+- Wrap the launcher around this: flipwin before and after (gwin re-points plane 7 about 3 s after the use-case change), then wait for the player to exit.
+- Before starting, if no vcavsrv is running, remove a stale `/tmp/vcavsrv.alive` (as `vtest.sh` does). A crashed vcavsrv leaves it behind, and the next one then waits for ever.
 
 ## Behaviour
 
 1. **Input.** The player reads the file or stdin with `pselect()` + `read()`, so short reads, slow pipes and EOF are handled. It packs whole 188-byte packets into the write block.
-   * A lost `0x47` sync byte triggers a resync: the player skips bytes until two sync bytes 188 apart.
-   * The skipped byte count is logged.
-   * 192-byte M2TS input is rejected with a hint. A trailing partial packet is dropped.
+   - A lost `0x47` sync byte triggers a resync: the player skips bytes until two sync bytes 188 apart.
+   - The skipped byte count is logged.
+   - 192-byte M2TS input is rejected with a hint. A trailing partial packet is dropped.
 2. **Prebuffer.** Up to 2 MiB (or the whole input, if it is smaller) is read **before the device is touched**.
-   * PAT/PMT in that window supply the codec, the PIDs and the audio track list.
-   * Bad input therefore never routes the monitor.
-   * The prebuffer goes out in one write (≤ 2 MB, because the type-0 ring takes only a few MB before PLAY). Then PLAY is sent. Tiny inputs are played after EOF.
+   - PAT/PMT in that window supply the codec, the PIDs and the audio track list.
+   - Bad input therefore never routes the monitor.
+   - The prebuffer goes out in one write (≤ 2 MB, because the type-0 ring takes only a few MB before PLAY). Then PLAY is sent. Tiny inputs are played after EOF.
 3. **Session open.** The steps are:
    1. watchdog fork;
    2. `dlopen` libpthread (preload), libvcavif, libmoc/librpc;
@@ -106,25 +106,25 @@ ffmpeg -i file.mkv -map 0:v:0 -map 0:a:0 -c copy -f mpegts -streamid 0:4113 -str
    9. the **unmute health probe**. If it fails, vcavsrv has no AVD channel (stale state after an earlier vcavsrv crash) and the player exits with rc 8. **Reboot** before the next run.
 4. **Start.** Video unmute → VIDEO PLAY → [AUDIO unmute → AUDIO PLAY] → STREAM_IOCPLAY → video unmute.
 5. **PCR pacing.**
-   * The player tracks the last PCR written, in 45 kHz units (base/2 = 27 MHz/600).
-   * It polls `elapsed` (`0x4004d610`, the display PTS) every 50 ms.
-   * It writes the next block only while `pcr_written − elapsed < lead`. Before the first picture the reference is the first PCR.
-   * Blocks are 4 MiB. When pacing says wait, the player waits; it does not write small pieces. The only exception is an input so slow that the lead drops below about 1 s: then a partial block of ≥ 1 MiB (or anything, below 0.25 s) goes out early.
-   * Every write also needs `FeedDecs in flight` (`0x8004d617`) ≤ `--max-inflight`. Together with the lead this keeps vcavsrv's ring gate from ever refusing a write, so VcAvWrite (which retries −ENOSPC for ever) never blocks.
-   * Because PTS ≈ PCR + mux delay (0.7 s with ffmpeg), the real buffer is about lead + 0.7 s. Expect the lead to overshoot by up to one block (about 1.3 s at 25 Mbps).
+   - The player tracks the last PCR written, in 45 kHz units (base/2 = 27 MHz/600).
+   - It polls `elapsed` (`0x4004d610`, the display PTS) every 50 ms.
+   - It writes the next block only while `pcr_written − elapsed < lead`. Before the first picture the reference is the first PCR.
+   - Blocks are 4 MiB. When pacing says wait, the player waits; it does not write small pieces. The only exception is an input so slow that the lead drops below about 1 s: then a partial block of ≥ 1 MiB (or anything, below 0.25 s) goes out early.
+   - Every write also needs `FeedDecs in flight` (`0x8004d617`) ≤ `--max-inflight`. Together with the lead this keeps vcavsrv's ring gate from ever refusing a write, so VcAvWrite (which retries −ENOSPC for ever) never blocks.
+   - Because PTS ≈ PCR + mux delay (0.7 s with ffmpeg), the real buffer is about lead + 0.7 s. Expect the lead to overshoot by up to one block (about 1.3 s at 25 Mbps).
 6. **End of stream.** After EOF and the last write, the player drains until elapsed reaches the highest video PTS written (or the last PCR if there was none), or until elapsed has not moved for 1.5 s. Then it tears down. rc 0.
 7. **Halt detection.**
-   * Elapsed frozen for 4 s while data is pending → `DECODER HALT`, clean teardown, rc 11. Pending means either ≥ 0.5 s of written data is ahead of the clock, or a full/final block is ready but the in-flight gate keeps refusing it.
-   * A frozen clock with nothing pending (the block is still filling from a slow input) is logged as an UNDERRUN and the player keeps waiting.
-   * No picture within 10 s + lead after PLAY → rc 11, with a hint (wrong codec or PID; in A/V mode, a missing audio PID).
-   * None of this runs while paused.
+   - Elapsed frozen for 4 s while data is pending → `DECODER HALT`, clean teardown, rc 11. Pending means either ≥ 0.5 s of written data is ahead of the clock, or a full/final block is ready but the in-flight gate keeps refusing it.
+   - A frozen clock with nothing pending (the block is still filling from a slow input) is logged as an UNDERRUN and the player keeps waiting.
+   - No picture within 10 s + lead after PLAY → rc 11, with a hint (wrong codec or PID; in A/V mode, a missing audio PID).
+   - None of this runs while paused.
 8. **Session limit.** vcavsrv delivers only 300 FeedDec transfers per session, and one write is one transfer. So:
-   * 290 writes logs a WARNING.
-   * At `--max-writes` (300) the player stops feeding, plays out what was delivered and exits with **rc 12**. The log gives `resume at input byte N (PCR t s)`.
-   * At 4 MiB per write that is ~1.26 GB: about 6.7 min at 25 Mbps, about 2.8 min at 60 Mbps.
-   * **TODO: seamless renewal.** Untested candidates (findings/vcav-ts-40mb.md §5d, vcav-audio.md §6):
-     * A/V mode may itself retire the transfer entries. The first A/V run should check this with `--block 96256`: if it plays past ~31 MB, the limit is gone. Then raise `--max-writes`.
-     * Otherwise, a STREAM `0x8004d61a` TermFeed re-arm + STREAM_IOCPLAY at in-flight 0 (with a visible glitch).
+   - 290 writes logs a WARNING.
+   - At `--max-writes` (300) the player stops feeding, plays out what was delivered and exits with **rc 12**. The log gives `resume at input byte N (PCR t s)`.
+   - At 4 MiB per write that is ~1.26 GB: about 6.7 min at 25 Mbps, about 2.8 min at 60 Mbps.
+   - **TODO: seamless renewal.** Untested candidates (findings/vcav-ts-40mb.md §5d, vcav-audio.md §6):
+     - A/V mode may itself retire the transfer entries. The first A/V run should check this with `--block 96256`: if it plays past ~31 MB, the limit is gone. Then raise `--max-writes`.
+     - Otherwise, a STREAM `0x8004d61a` TermFeed re-arm + STREAM_IOCPLAY at in-flight 0 (with a visible glitch).
 9. **Signals.** SIGTERM/SIGINT/SIGHUP are only delivered inside `pselect()`, never in the middle of a VcAv call. The original mask is restored around `VcAvCreate()`, so a vcavsrv the player spawns does not inherit the blocked set. They give a clean teardown and **rc 128+signal**. SIGPIPE is ignored.
 10. **Teardown.** The order is:
     1. [AUDIO STOP];
@@ -136,8 +136,8 @@ ffmpeg -i file.mkv -map 0:v:0 -map 0:a:0 -c copy -f mpegts -streamid 0:4113 -str
 
     vcavsrv is never killed; it exits by itself.
 11. **Watchdog.** This is a forked child that never touches vcavsrv. It covers two cases:
-    * The main loop makes no progress for `--watchdog` s, for example while wedged inside VcAvWrite or an ioctl. The child SIGKILLs the player. vcavsrv then cleans up on the closed sockets, as after the TIMEOUT kills seen live. The child waits 2 s, restores the home routing, removes the FIFO and writes `state=done rc=137 reason=watchdog`.
-    * The player dies while still routed (kill -9, crash). The child does the same restore and writes `rc=-1 reason=crashed`.
+    - The main loop makes no progress for `--watchdog` s, for example while wedged inside VcAvWrite or an ioctl. The child SIGKILLs the player. vcavsrv then cleans up on the closed sockets, as after the TIMEOUT kills seen live. The child waits 2 s, restores the home routing, removes the FIFO and writes `state=done rc=137 reason=watchdog`.
+    - The player dies while still routed (kill -9, crash). The child does the same restore and writes `rc=-1 reason=crashed`.
 
 ## Control FIFO
 
@@ -173,7 +173,7 @@ warm-up off. In-session seeks and switches never warm up.
 
 `/tmp/ub820play.status` is rewritten about once a second, and on `status`, via a temp file + rename. It is one line:
 
-```
+```text
 state=playing pos=12.345 elapsed=13.745 bytes=46137080 in=48234220 writes=11/300 lead=3.120 inflight=0 codec=hevc route=4k audio=0x1100/eac3 rc=-
 ```
 
@@ -216,10 +216,10 @@ state=playing pos=12.345 elapsed=13.745 bytes=46137080 in=48234220 writes=11/300
 
 ## Known limits
 
-* **4KOTT tears down the home UI.** ub820play's own restore brings back the pool and `ACEMGR Run`, but not the home's ADS resources. The launcher runs `homerestore` after a 4KOTT session, which brings the home back (2026-11-28). A ≤ 1080p `--hd` run leaves the home intact. **Do not use the YouTube DIAL start/stop for recovery:** it leaves a SysV semaphore held and AVD in a bad state (LOG 2026-11-27 ~18:30).
-* **A vcavsrv crash while AVD is open needs a reboot.** It leaves stale SHMAVD/avccdd state behind. rc 8 at the health probe is the symptom.
-* **Seeking** is the `reopen` command (in-session). It lands on the keyframe before the target, so up to one GOP is repeated. The classic stop + `ffmpeg -ss` restart is kept as a fallback (`UB820_FASTSEEK=0` in the launcher).
-* **Validation so far:** the player was only exercised on the host, against stub vcavsrv/MOC libraries. Tested: file and stdin input, a tiny file, garbage and mid-stream resync, SIGTERM, every FIFO command, the 290/300 limit, halt, the watchdog, kill -9 recovery and A/V track switching. Since then it has run on the device daily (4K HDR, seeks, switches, warm-up start).
+- **4KOTT tears down the home UI.** ub820play's own restore brings back the pool and `ACEMGR Run`, but not the home's ADS resources. The launcher runs `homerestore` after a 4KOTT session, which brings the home back (2026-11-28). A ≤ 1080p `--hd` run leaves the home intact. **Do not use the YouTube DIAL start/stop for recovery:** it leaves a SysV semaphore held and AVD in a bad state (LOG 2026-11-27 ~18:30).
+- **A vcavsrv crash while AVD is open needs a reboot.** It leaves stale SHMAVD/avccdd state behind. rc 8 at the health probe is the symptom.
+- **Seeking** is the `reopen` command (in-session). It lands on the keyframe before the target, so up to one GOP is repeated. The classic stop + `ffmpeg -ss` restart is kept as a fallback (`UB820_FASTSEEK=0` in the launcher).
+- **Validation so far:** the player was only exercised on the host, against stub vcavsrv/MOC libraries. Tested: file and stdin input, a tiny file, garbage and mid-stream resync, SIGTERM, every FIFO command, the 290/300 limit, halt, the watchdog, kill -9 recovery and A/V track switching. Since then it has run on the device daily (4K HDR, seeks, switches, warm-up start).
 
 ## Jukebox mode (audio only, 2026-11-30)
 
@@ -229,26 +229,26 @@ fed through rtsc buf → ch → stout00 → `/dev/dtv/tdavav0`, which is the sto
 still named `ub820play`, so `pidof ub820play`, the ctl FIFO and the status file work as they do for films. Background:
 [docs/MUSIC-PLAYER.md](../../docs/MUSIC-PLAYER.md).
 
-* **ctl:** `stop`, `pause`, `resume`, `reopen <fifo|file> <gen>` (drops the queued audio and restarts the jukebox at
+- **ctl:** `stop`, `pause`, `resume`, `reopen <fifo|file> <gen>` (drops the queued audio and restarts the jukebox at
   the same sample rate, ~0.2 s), `status`.
-* **status:** `state=prebuffer|playing|draining|done[-paused] pos= elapsed= bytes= lead= inflight= codec=pcm
+- **status:** `state=prebuffer|playing|draining|done[-paused] pos= elapsed= bytes= lead= inflight= codec=pcm
   route=jukebox audio=pcm/48000 rc= [reason=] [seek=G:ok|refused|failed]`. `pos` is the seconds of the current
   generation actually played. The clock is anchored to the audio buffer's read pointer once per generation.
-* **Exit codes:** 0 end or `stop`; 3 libraries; 20 `AVD_Open`; 21 `AVD_StartJukebox`; 22 rtsc/TDAV setup or a write;
+- **Exit codes:** 0 end or `stop`; 3 libraries; 20 `AVD_Open`; 21 `AVD_StartJukebox`; 22 rtsc/TDAV setup or a write;
   23 no drain (the decoder never read the audio buffer); 24 input; 128+N signal.
-* **Environment (debug):**
-  * `UB820_JB_STEP=1|2`: open/close only, or start/stop without a feed.
-  * `UB820_JB_ENDIAN` (1 = little endian, the default; 0 = big), `UB820_JB_ATYPE` (0x14), `UB820_JB_CHCODE` (2),
+- **Environment (debug):**
+  - `UB820_JB_STEP=1|2`: open/close only, or start/stop without a feed.
+  - `UB820_JB_ENDIAN` (1 = little endian, the default; 0 = big), `UB820_JB_ATYPE` (0x14), `UB820_JB_CHCODE` (2),
     `UB820_JB_QCODE` (1).
-  * `UB820_JB_LEAD_MS` (1500): audio kept ahead of the play clock.
-  * `UB820_JB_ROUTE`: the MOC routing.
-    * `divx` (the default) is the film / black-video routing: play mode 7, the DIVX widget and `BindDecoder(0, 0x12)`,
+  - `UB820_JB_LEAD_MS` (1500): audio kept ahead of the play clock.
+  - `UB820_JB_ROUTE`: the MOC routing.
+    - `divx` (the default) is the film / black-video routing: play mode 7, the DIVX widget and `BindDecoder(0, 0x12)`,
       restored at exit like a film.
-    * `audio` is only `BindDecoder(0, 0x17)`, as the stock MP3 player does.
-    * `none` skips routing.
-    * `divx` and `audio` also send the stock player's 9-attribute PCM stream report.
-  * `UB820_JB_REOPEN_RESTART` (1), `UB820_JB_EVENTS` (0 = no AVD event thread), `UB820_JB_NODRAIN_FAIL` (1),
+    - `audio` is only `BindDecoder(0, 0x17)`, as the stock MP3 player does.
+    - `none` skips routing.
+    - `divx` and `audio` also send the stock player's 9-attribute PCM stream report.
+  - `UB820_JB_REOPEN_RESTART` (1), `UB820_JB_EVENTS` (0 = no AVD event thread), `UB820_JB_NODRAIN_FAIL` (1),
     `UB820_JB_STALL_MS` (6000).
-* **Status:** the decoder consumes the PCM in real time (its read pointer advances at exactly 192 kB/s), but nobody
+- **Status:** the decoder consumes the PCM in real time (its read pointer advances at exactly 192 kB/s), but nobody
   has listened to it on HDMI yet. The music player uses it only when the opt-in flag is set, and falls back to the
   black-video path if it fails.

@@ -15,7 +15,7 @@ Run the first and last detached (for example `setsid ./ub820klog.sh &`). Stop th
 
 ## Cautions
 
-* **The console stays at the stock level 7.** The big SysRq reports (`mem`, `blocked`) also go out on the
+- **The console stays at the stock level 7.** The big SysRq reports (`mem`, `blocked`) also go out on the
   115200-baud UART and can stall a CPU for a second or two. Don't run them during playback.
-* **Never write traces into the player's `/tmp`.** It is tmpfs with no swap. A trace that filled it once starved
+- **Never write traces into the player's `/tmp`.** It is tmpfs with no swap. A trace that filled it once starved
   YouTube and wedged the decoder until a reboot.

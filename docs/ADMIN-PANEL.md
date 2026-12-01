@@ -5,12 +5,14 @@ DP-UB820's `AjaxCeplay` engine. Method and specifications only. No keys, firmwar
 source are included here. Run this only on hardware you own.
 
 ## Result
+
 On the home menu, the remote sequence **Up Up Down Down Up Down** opens a panel. It shows live
 status (IP, SSH, telnet, GPU power policy) and lets you toggle services. RETURN closes it back to
 a working home menu. The panel can be opened and closed any number of times. Everything is
 deployed as `/conf` data over a tmpfs overlay, so no reflash is needed to iterate.
 
 ## Getting data back from the backend
+
 - The RUI `XMLHttpRequest` is a **JS shim over a native `http_request(obj)`**, not a browser XHR.
   `setRequestHeader` is a no-op. Requests **do reach** a localhost CGI (GET and POST bodies alike),
   but `responseText` comes back **empty** with status 422, regardless of Content-Type or
@@ -23,6 +25,7 @@ deployed as `/conf` data over a tmpfs overlay, so no reflash is needed to iterat
   fire; timers created from key handlers do.
 
 ## Closing back to the home menu (the hard part)
+
 - Switching to a view (`AceAppChange_OnChange` → `on_stage`) runs the outgoing view's stage-out
   hook, which tears the home menu (portal) down. Switching back does **not** redraw it, so you get
   a black screen.
@@ -39,6 +42,7 @@ deployed as `/conf` data over a tmpfs overlay, so no reflash is needed to iterat
   portal, never from inside the view being discarded).
 
 ## Catching remote keys on the home menu
+
 - Wrapping the global `onkeydown` from the bootstrap catches **nothing**: the portal receives
   keys on its **stage object's `key_hook`**, which the native side calls directly.
 - The global `stages{}` map (used by the library's `discard_stage` wrapper) gives you the
@@ -53,6 +57,7 @@ deployed as `/conf` data over a tmpfs overlay, so no reflash is needed to iterat
   are unknown.
 
 ## Safety design
+
 - Backend: localhost-only CGI with a fixed command allowlist. State changes need POST plus a
   per-device token. The token reaches the view as an encrypted module that web content can't
   `load()`. The backend refuses to disable the last remote-access service.

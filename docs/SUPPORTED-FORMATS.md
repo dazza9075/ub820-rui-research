@@ -7,9 +7,9 @@ unless the status says otherwise. Background: [NATIVE-PLAYER.md](NATIVE-PLAYER.m
 [MUSIC-PLAYER.md](MUSIC-PLAYER.md).
 
 **Status:**
-* ✅ **Working**: tested on the player.
-* 🟡 **Should work**: hardware or decoder support is there, but no file was tested, or a catch is noted.
-* ❌ **Doesn't work**.
+- ✅ **Working**: tested on the player.
+- 🟡 **Should work**: hardware or decoder support is there, but no file was tested, or a catch is noted.
+- ❌ **Doesn't work**.
 
 ## Resolution, frame rate and HDMI output
 

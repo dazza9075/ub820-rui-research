@@ -7,6 +7,7 @@ modules under `/dtvrec/data/rui/ace001/{jslib,bdav,...}` come in two forms:
   string/identifier tables are UTF-16, readable with `strings -e l`).
 
 ## The cipher
+
 - **AES-128-CBC, IV = 16 zero bytes, no padding.**
 - Implemented with stock OpenSSL (`libcrypto.so.1.0.0`) in the normal world (NOT the TEE).
 - A native JS class **`CipherKey`** with method **`setKey(key16)`** (both found via Ghidra:
@@ -16,6 +17,7 @@ modules under `/dtvrec/data/rui/ace001/{jslib,bdav,...}` come in two forms:
   modest set of captured windows decrypts many files.
 
 ## Why you must *trigger* a decrypt
+
 At runtime the engine loads the pre-built `*.js.cache`, so it **never decrypts `.js`** during normal
 use (keys are only used at factory cache-build). Two ways to force it on your own device:
 - **Delete the `*.js.cache`** (that have a `.js` sibling) in a custom firmware → the engine must
@@ -24,10 +26,12 @@ use (keys are only used at factory cache-build). Two ways to force it on your ow
   and log key+iv as each module loads. Navigate menus/apps/disc to load every module.
 
 ## Decrypt
+
 `openssl enc -d -aes-128-cbc -K <keyhex> -iv 00000000000000000000000000000000 -nopad -in <file.js>`
 Try each captured key against each file; the one that yields clean JS is the match.
 
 ## Notes
+
 - There's a second, unrelated crypto subsystem for auth/config params: `EVP_BytesToKey`
   (password-derived, CBC) with constant passphrases. Different code path, not the module key.
 - The DRM keys (PlayReady/Widevine/AACS) live in the TrustZone secure world and are **not**
@@ -38,7 +42,7 @@ Try each captured key against each file; the one that yields clean JS is the mat
 The per-`.js` key does **not** have to be captured at runtime — it is a deterministic function of the
 **filename**, computable offline from the engine binary alone (verified against runtime-captured keys):
 
-```
+```text
 basename = filename after the last '/'
 index    = ( XOR of the five big-endian 32-bit words of SHA1(basename) ) % 9
 key      = KEY_TABLE[index]     # 16 bytes; AES-128-CBC, IV=0 (+ CFB tail, see above)
