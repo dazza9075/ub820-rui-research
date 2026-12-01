@@ -6,6 +6,12 @@ the 2026-12-01 retry fix for that preset, and which lossless builds go to which 
 `examples/player/ub820run.sh` and `examples/player/ub820play.c`. Method only: the patched `vcavsrv` copies are made
 locally from your own unit and are not in this repo.
 
+> **Status 2026-12-01 (regression, under investigation):** HD-route films currently play with sound but **no picture**.
+> This was seen on a fresh boot, with and without 24p, with the stock and the lossless `vcavsrv` builds. The 4KOTT route
+> shows a picture for the same files. **Workaround:** create the 0-byte flag `/conf/ub820.no_hdroute`, which sends every
+> film to 4KOTT (as before the HD route existed). The cost is the home-screen flash at the film start. The lossless +
+> 24p → 4KOTT rule in §5 was an early, partial reading of the same fault.
+
 **Tags:** [M] = measured on the device, [C] = confirmed in code (disassembly or source), [I] = inferred.
 
 ## 1. Two routes, chosen per file

@@ -239,7 +239,10 @@ gen_start(){ local G=$1
   if [ "$($BB cat $D/mode 2>/dev/null)" = jb ]; then
     $BB setsid $BB sh -c "\"$SELF\" feed $G $2 \"$3\" > $D/in.$G" < /dev/null > /dev/null 2>&1 7>&- &
     echo $! > $D/gpid.$G; return 0; fi
-  if lpcm_on; then AO="-c:a pcm_bluray"; else AO="-c:a ac3 -b:a 640k"; fi
+  # the codec is fixed per session (ub820play's --acodec and the bound vcavsrv are set at the session start): follow
+  # the session's marker, not the live flag. 2026-12-01: LPCM toggled off mid-session -> the next track came as AC-3
+  # into the LPCM decoder -> silence (ABB underflow every 2 s). A changed setting applies from the next session.
+  if [ -f /tmp/ub820music.lpcm.act ]; then AO="-c:a pcm_bluray"; else AO="-c:a ac3 -b:a 640k"; fi
   $BB setsid $BB sh -c "\"$SELF\" feed $G $2 \"$3\" | $FFM -nostdin -v error -f s16le -ar 48000 -ac 2 -i - -stream_loop -1 -i $BLACK \
     -map 1:v -map 0:a -c:v copy $AO -shortest -f mpegts -mpegts_flags +resend_headers -streamid 0:4113 -streamid 1:4352 \
     -pcr_period 20 - > $D/in.$G 2>> $D/enc.log" < /dev/null > /dev/null 2>&1 7>&- &

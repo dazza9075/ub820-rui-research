@@ -94,3 +94,14 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
   is up to 14 s in all. A second film started right after another had played on the old mode with no picture.
 - This repo: brought up to date with the work above; a changelog (this file), a docs index in the README, and stale
   claims corrected in place.
+
+## 2026-12-01 (later)
+
+- **HD-route regression:** films on the HD (DIVX) route play with sound but no picture, on any build, with or without
+  24p. Workaround: the `/conf/ub820.no_hdroute` flag (every film on 4KOTT). Under investigation
+  ([HD-ROUTE-AND-24P.md](docs/HD-ROUTE-AND-24P.md)).
+- **Music:**
+  - AC-3 music verified by ear.
+  - The LPCM option is silent by ear: leave it off.
+  - The track encoder now follows the session's audio mode, which fixes silence after a mid-session LPCM toggle
+    ([MUSIC-PLAYER.md](docs/MUSIC-PLAYER.md)).

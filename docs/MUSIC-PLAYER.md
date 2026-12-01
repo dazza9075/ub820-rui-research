@@ -26,7 +26,10 @@ each with a 25 s test track, the console captured and the mocserver monitor attr
 - **Default:** a looped black still plus AC-3 2.0 640k on the HD (DIVX) route. The video plane is never shown: the
   admin panel or the home screen stays drawn on top, so the TV UI *is* the now-playing screen.
 - **Lossless option (opt-in, flag `ub820music.lpcm`):** BD LPCM 48 kHz/16-bit, muxed the Blu-ray way. It needs the
-  lossless `vcavsrv` build. Not verified by ear.
+  lossless `vcavsrv` build. **Heard on 2026-12-01: silent.** The decoder takes the stream but nothing is
+  audible on HDMI, so leave it off. The default AC-3 path is verified by ear.
+- **The audio mode is fixed per session.** The track encoder follows the mode the session started in. Toggling LPCM
+  mid-session used to make the next track AC-3 into the LPCM decoder, which was silent. Fixed 2026-12-01.
 - Everything is resampled to 48 kHz (BD LPCM has no 44.1 kHz). 24-bit sources are dithered to 16 bit.
 - **Gapless by construction:** one continuous PCM stream per session.
 
