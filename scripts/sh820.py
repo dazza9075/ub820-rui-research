@@ -2,7 +2,8 @@
 # UB820 shell: connect via telnet (sash), immediately exec busybox ash (full syntax),
 # run the command, print output. Usage: sh820.py <ip> '<shell command>'
 import socket, sys, time
-ip  = sys.argv[1] if len(sys.argv) > 1 else "10.82.3.224"
+if len(sys.argv) < 2: sys.exit("usage: sh820.py <player-ip> '<shell command>'")
+ip  = sys.argv[1]
 cmd = sys.argv[2] if len(sys.argv) > 2 else "id"
 IAC,DONT,DO,WONT,WILL = 255,254,253,252,251
 def neg(data):
