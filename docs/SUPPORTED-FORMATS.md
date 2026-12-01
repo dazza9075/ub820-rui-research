@@ -34,7 +34,8 @@ mode before PLAY, as the disc player does, so this happens behind the loading sc
 first picture. If the TV has not switched after 7 s, the mode is requested once more (2026-12-01). Seeks and audio
 switches don't cause another black-out.
 
-**Routes:** ≤ 1080p SDR files play on the HD (DIVX) route, which keeps the home screen alive underneath. 4K, HDR,
+**Routes (HD route: no picture since a 2026-12-01 regression; workaround `/conf/ub820.no_hdroute`, see
+[HD-ROUTE-AND-24P.md](HD-ROUTE-AND-24P.md)):** ≤ 1080p SDR files play on the HD (DIVX) route, which keeps the home screen alive underneath. 4K, HDR,
 hardware DivX/Xvid and films with lossless audio at 24p play on the 4KOTT route.
 
 ## HDR
@@ -80,7 +81,7 @@ on or off.
 | HE-AAC, multichannel AAC | → AC-3 | → AC-3 | ✅ | |
 | MP3, MP2 | copied | copied | ✅ | |
 | Dolby Digital Plus (E-AC-3) | copied | copied | 🟡 | plays; whether the soundbar sees it as DD+ / Atmos is untested |
-| LPCM, FLAC, Vorbis, Opus | → AC-3 | → AC-3 | ✅ | works, but lossy: no lossless PCM path for films yet (the music player has an opt-in BD LPCM path, not yet verified by ear) |
+| LPCM, FLAC, Vorbis, Opus | → AC-3 | → AC-3 | ✅ | works, but lossy: no lossless PCM path for films yet (the music player's opt-in BD LPCM path was silent by ear on 2026-12-01) |
 
 **Audio track switching:** the AUDIO key cycles through the tracks with an on-screen label. It works during
 playback, and the picture comes back in about 3.6 s.

@@ -27,7 +27,7 @@ USB / NAS file → ffmpeg (static, armv7, on the player) → MPEG-TS (PCR, video
 - **MOC routing** (libmoc over RPC to mocserver) makes the decoder visible:
   - 4K: play mode 8 + SW_VIDEODL (0x13) = the "4KOTT" use case. apl_mgr tears down the home UI. Every file used it from 2026-11-28 to 2026-11-30.
   - HD: play mode 7 + SW_DIVX (0x12). The home UI survives. On 2026-11-28 gserver kept redrawing the home over the video, so it was dropped.
-  - **Correction (2026-11-30):** the HD route is back, per file, for ≤ 1080p SDR. subovl now owns plane 7 during play, and `vcavsrv`'s two audio report sites are retyped for the DIVX attribute table. HDR, hardware MPEG-4 and lossless + 24p films stay on 4KOTT. See [HD-ROUTE-AND-24P.md](HD-ROUTE-AND-24P.md).
+  - **Correction (2026-11-30):** the HD route is back, per file, for ≤ 1080p SDR. subovl now owns plane 7 during play, and `vcavsrv`'s two audio report sites are retyped for the DIVX attribute table. HDR, hardware MPEG-4 and lossless + 24p films stay on 4KOTT. See [HD-ROUTE-AND-24P.md](HD-ROUTE-AND-24P.md). **2026-12-01:** the HD route regressed to sound without picture; workaround `/conf/ub820.no_hdroute`.
 - **Home restore after 4K:** an AM "go home" event (c:59 f:42004, payload 11) over libev to apl_acemgr's queue, then `ACEMGR_PlayerExecFunc(5 /*ONPLAY*/)` from libacemgr.so (preload libapl_envlib.so for `apl_dbg_output_check`). See `examples/player/homerestore.c`.
 - **Audio:** VIDEO property +0 = 2 (A/V). AUDIO property 0x20 bytes (GET 0x4020d704 / SET 0x8020d703): +0 = 2, +2 = vcav codec, +4 = PID, +0x1c = fs.
   - vcav codecs: 0 AAC, 1 AC-3, 2 MPEG audio, 8 E-AC-3.
