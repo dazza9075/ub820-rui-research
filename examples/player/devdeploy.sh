@@ -6,10 +6,13 @@
 #              Only persist a set you want to keep: the bundle is what every later boot runs.
 # Set UB820_HOST=<player-ip> and (optionally) UB820_KEY=<path to your ssh key>; P = the folder with the built files.
 # The vcavsrv.* names below are patched copies of the player's own vcavsrv that you make locally from your own unit
-# (see docs/NATIVE-PLAYER.md); they are not part of this repo. Missing files are skipped.
+# (see docs/NATIVE-PLAYER.md); they are not part of this repo. ffmpeg-music and ubm-black.mkv are built locally too
+# (examples/player/ffmpeg/, docs/MUSIC-PLAYER.md). Missing files are skipped.
 K="${UB820_KEY:+-i $UB820_KEY}"; D="root@${UB820_HOST:?set UB820_HOST=<player-ip>}"; P=${UB820_SRC:-$HOME/ub820-research/poc}
 PERSIST=0; [ "$1" = --persist ] && PERSIST=1
-FILES="ub820play ub820run.sh ub820keys ub820sub.sh subdump keyinj runlow homerestore subovl flipclear flipwin iosdprobe conscap semfix exmemread vcavsrv.lossless vcavsrv.ll_thd vcavsrv.ll_ma vcavsrv.ll_hr vcavsrv.ll_core vcavsrv.ll_all vcavsrv.ll2_thd vcavsrv.ll2_ma vcavsrv.ll2_hr vcavsrv.ll2_core vcavsrv.v24 vcavoutmode.so vcavsrv.ll2_thd.24p vcavsrv.ll2_ma.24p vcavsrv.ll2_hr.24p vcavsrv.ll2_core.24p vcavsrv.ll_all.24p vcavsrv.m4 nasmount.sh mocaprobe mocmon mocpoll mocreport mocset fipset player_skeleton vtest.sh"
+FILES="ub820play ub820run.sh ub820keys ub820sub.sh subdump keyinj runlow homerestore subovl flipclear flipwin iosdprobe conscap semfix exmemread vcavsrv.lossless vcavsrv.ll_all vcavsrv.ll2_thd vcavsrv.ll2_ma vcavsrv.ll2_hr vcavsrv.ll2_core vcavsrv.v24 vcavoutmode.so vcavsrv.ll2_thd.24p vcavsrv.ll2_ma.24p vcavsrv.ll2_hr.24p vcavsrv.ll2_core.24p vcavsrv.ll_all.24p vcavsrv.m4 nasmount.sh nfsls mocaprobe mocmon mocpoll mocreport mocset fipset player_skeleton vtest.sh wifisteer wlpriv nlreg regdbgb wifigb.sh ub820music.sh ffmpeg-music ubm-black.mkv"
+# 2026-11-30: vcavsrv.ll_thd/ll_ma/ll_hr/ll_core dropped: ub820run picks them only when both the ll2_ twin and ll_all
+# are missing (both are in the bundle); vcavsrv.lossless stays (lossless gate + fallback). Old copies: rm by hand.
 src(){ case $1 in ffmpeg) echo $HOME/ub820-media/ffmpeg-arm/install/bin/ffmpeg;; smbfs) echo $P/smbfs/smbfs;; media.cgi) echo $P/media.cgi;; *) echo $P/$1;; esac; }
 dst(){ case $1 in media.cgi) echo /tmp/mediaweb/cgi-bin/media;; *) echo /tmp/$1;; esac; }
 ALL=""; for f in $FILES ffmpeg smbfs media.cgi; do [ -f "$(src $f)" ] && ALL="$ALL $f"; done

@@ -16,7 +16,8 @@
 #            re-encoded to MPEG-2 on the fly (fine for SD, ~real time at 720p).
 #     audio: AAC / AC-3 / E-AC-3 / MP2 / MP3 -> copied; DTS, DTS-HD, TrueHD, FLAC, Vorbis, Opus, PCM ... -> AC-3 5.1 640k
 #            (vcavsrv's codec table cannot select DTS/TrueHD; see findings/vcav-audio.md).
-#     routing: --4k (4KOTT use case, home UI torn down, homerestore after) for every file; UB820_ROUTE=hd = DIVX route.
+#     routing: --hd (DIVX use case, home kept alive) for <= 1080p SDR, --4k (4KOTT, home torn down, homerestore after)
+#              for bigger / HDR / DivX-hardware files (HD route block; UB820_ROUTE=hd|4k, /conf/ub820.no_hdroute = off).
 # Env: UB820_BIN (dir with ffmpeg/ub820play, default /tmp), UB820_DRY=1 (print the pipeline only).
 BB=/bin/busybox; BIN=${UB820_BIN:-/tmp}; FF=$BIN/ffmpeg; PL=$BIN/ub820play
 FFX=$FF; [ -n "${UB820_NICE:-}" ] && FFX="$BB nice -n $UB820_NICE $FF"   # the streaming ffmpeg(s)
@@ -35,6 +36,25 @@ export LD_LIBRARY_PATH=/usr_root/lib:/lib:/usr/lib:/usr/X11R6/lib:/usr/dtvrec/li
 ctlw(){ ( echo "$1" > /tmp/ub820play.ctl ) & _w=$!; _i=0
   while kill -0 $_w 2>/dev/null && [ $_i -lt 20 ]; do $BB usleep 100000; _i=$((_i+1)); done
   kill -0 $_w 2>/dev/null && { kill $_w 2>/dev/null; return 1; }; return 0; }
+# ---- auto lossless BEGIN (G4, 2026-11-30; findings/hd-audio-output.md 11.1 item 4) ----
+# Lossless passthrough (DTS / TrueHD copied) follows the Panasonic Setup's digital audio output, read READ-ONLY from
+# mocserver's key store in /proc/<mocserver>/mem: entry = 0x18bd78 + key*28 + bank*0x12bec (bank = int @0x19e7ec),
+# fields NOW / RRV / WORK; the getter (mocserver 0x65b04) returns WORK. Keys: 0x1b6 ASET_DTS_MODE, 0x1b8
+# ASET_DOLBY_DIGITAL_HD_MODE (TrueHD), 0x1b9 ASET_DTS_HD_MODE; values 0 PCM, 1 Bitstream, 2 off (AVIOLIB chooser).
+# Only for the analysed mocserver build (md5 of /proc/<pid>/exe); NOW != WORK or any odd value = unknown (prints
+# nothing = no automatic lossless). Nothing is ever written. "ub820run.sh --llsetup" prints "<DTS> <TrueHD> <DTS-HD>".
+ll_setup(){
+  _p=$($BB pidof mocserver); _p=${_p%% *}; [ -n "$_p" ] || return 0
+  [ "$($BB md5sum /proc/$_p/exe 2>/dev/null | $BB cut -d' ' -f1)" = 8bed2caec0e454fc632f41cc52af2510 ] || return 0
+  _bk=$($BB dd if=/proc/$_p/mem bs=4 skip=$((0x19e7ec / 4)) count=1 2>/dev/null | $BB hexdump -v -e '1/4 "%d"')
+  case "$_bk" in 0|1) ;; *) return 0;; esac
+  _o=""; for _k in 0x1b6 0x1b8 0x1b9; do
+    _v=$($BB dd if=/proc/$_p/mem bs=4 skip=$(( (0x18bd78 + _k * 28 + _bk * 0x12bec) / 4 )) count=3 2>/dev/null |
+      $BB hexdump -v -e '3/4 "%d " "\n"' | $BB awk '$1 == $3 && $3 >= 0 && $3 <= 2 {print $3}')
+    [ -n "$_v" ] || return 0; _o="$_o $_v"; done
+  echo $_o; }
+if [ "$1" = --llsetup ]; then ll_setup; exit 0; fi
+# ---- auto lossless END (part 1) ----
 if [ "$1" = --aswitch ]; then
   SC=/tmp/ub820run.seekcmd
   if [ -s $SC ] && $BB grep -q '^aswitch=reopen' $SC && $BB grep -q 'state=playing' /tmp/ub820play.status 2>/dev/null &&
@@ -67,6 +87,9 @@ if [ "$1" = --seek ]; then
     case "$R" in ok|failed|refused) break;; esac; $BB usleep 100000; i=$((i+1)); done
   echo "ub820run --seek: #$G $R after $((i/10)).$((i%10)) s" >> /tmp/ub820run.seek.log
   [ -n "$OP" ] && [ "$OP" != "$NP" ] && kill "$OP" 2>/dev/null
+  # read-ahead buffer: the session's first ub820buf (in the main pipeline, not a seek helper) never sees EPIPE (ub820play
+  # keeps that pipe open) and would hold its RAM ring until the film ends: once the new stream is in, end every other one
+  [ "$R" = ok ] && for _p in $($BB pidof ub820buf); do [ "$_p" != "$NP" ] && kill "$_p" 2>/dev/null; done
   $BB rm -f $FI                                            # the open fds keep the FIFO alive; the name is not needed
   if [ "$R" = refused ]; then kill $NP 2>/dev/null; echo "${OB:-0}" > /tmp/ub820run.base; sfail; fi
   # subtitles: re-extract from the new position (keeps the choice, no OSD message)
@@ -76,6 +99,20 @@ fi
 # ---- seek-polish END ----
 F="$1"; AT="${2:-0}"; SS="${3:-}"; ST="${4:-none}"; STARG="$ST"
 [ -r "$F" ] || { echo "usage: $0 <file> [audio_track|none] [start_s] [sub_track|none|auto|file.srt]" >&2; exit 1; }
+# ---- pre-play Wi-Fi check BEGIN (2026-11-30, findings/wifi-steering.md): on 2.4 GHz at a film start, run
+# "wifisteer once" (kicks to the best 5 GHz node of the SSID if one is usable). It refuses while ub820play/ffmpeg run,
+# so it goes before the first probe. On 5 GHz it costs one status query (no scan, no delay). Never killed or timed out:
+# a kick cut short would leave the driver on SETBAND 1. Off: UB820_STEER=0 or /conf/ub820.nosteer; skipped when
+# wifisteer is missing. UB820_WIFISTEER = another binary (tests).
+WSB=${UB820_WIFISTEER:-$BIN/wifisteer}
+if [ -z "${UB820_DRY:-}" ] && [ "${UB820_STEER:-1}" != 0 ] && [ -x "$WSB" ] && [ ! -f /conf/ub820.nosteer ] &&
+   "$WSB" status 2>/dev/null | $BB grep -q '(2.4 GHz)'; then
+  WSC=$($BB head -c 2 /conf/ub820.wifi_country 2>/dev/null); case "$WSC" in [A-Z0-9][A-Z0-9]) ;; *) WSC= ;; esac
+  echo "ub820run: Wi-Fi on 2.4 GHz at the film start: wifisteer once" >&2
+  WS_COUNTRY=$WSC "$WSB" once >> /tmp/wifisteer.log 2>&1
+  echo "ub820run: Wi-Fi now: $("$WSB" status 2>/dev/null)" >&2
+fi
+# ---- pre-play Wi-Fi check END ----
 INFO=$($FF -hide_banner -i "$F" 2>&1)
 # ---- info panel text (subovl shows it on PLAYBACK INFO): /tmp/ub820run.info = title, video, subtitles;
 #      /tmp/ub820run.ainfo = "<track>\t<description>" per audio track. Latin-1 only (the overlay font).
@@ -87,6 +124,20 @@ adesc(){ # $1 = ffmpeg "Stream ... Audio:" line
   case "$_p" in *Atmos*|*DTS*|*TrueHD*) _n="$_p";; esac
   printf '%s %s \302\267 %s kHz' "$_n" "$_ch" "$($BB awk -v h="${_hz:-0}" 'BEGIN{printf "%g", h/1000}')"; }
 : > /tmp/ub820run.ainfo
+# ---- auto lossless (part 2): the lossless choice. Manual switch first: /tmp|/conf/ub820.lossless = on (wins),
+# /tmp|/conf/ub820.lossless.off = off; neither = automatic: TrueHD tracks when Setup sends Dolby as Bitstream (0x1b8),
+# DTS tracks when DTS and DTS-HD are Bitstream (0x1b6 + 0x1b9). UB820_LLAUTO=0 = no automatic lossless.
+LLM=auto; LLTHD=0; LLDTS=0
+if [ -f /tmp/ub820.lossless ] || [ -f /conf/ub820.lossless ]; then LLM=on
+elif [ -f /tmp/ub820.lossless.off ] || [ -f /conf/ub820.lossless.off ]; then LLM=off
+elif [ "${UB820_LLAUTO:-1}" = 0 ]; then LLM=off
+elif ! echo "$INFO" | $BB grep -qE 'Stream #.*Audio: (truehd|dts)'; then :     # nothing lossless to play: no read
+else LLS=$(ll_setup)
+  if [ -n "$LLS" ]; then _d=${LLS%% *}; _h=${LLS##* }; _t=${LLS#* }; _t=${_t%% *}
+    [ "$_t" = 1 ] && LLTHD=1; [ "$_d" = 1 ] && [ "$_h" = 1 ] && LLDTS=1
+    echo "ub820run: lossless: automatic (Setup DTS/TrueHD/DTS-HD = $LLS; 1 = Bitstream): TrueHD $LLTHD, DTS $LLDTS" >&2
+  else echo "ub820run: lossless: automatic, Setup unreadable: off" >&2; fi
+fi
 VL=$(echo "$INFO" | $BB grep -m1 'Stream #.*Video:')
 [ -n "$VL" ] || { echo "no video stream" >&2; exit 2; }
 VC=$(echo "$VL" | $BB sed -n 's/.*Video: \([a-z0-9_]*\).*/\1/p')
@@ -130,7 +181,7 @@ if [ "$VC" = mpeg4 ] && [ "${UB820_M4HW:-1}" != 0 ] && [ -x $BIN/vcavsrv.m4 ]; t
 fi
 # --- end DivX agent block ---
 # ---- pulldown BEGIN (pulldown agent 2026-11-29; findings/divx-hw-and-encode.md section 1.15) ----
-# Some 29.97 fps rips are 23.976 film with every 5th picture a near-duplicate (e.g. some XviD film rips and an old DivX TV series):
+# Some 29.97 fps rips are 23.976 film with every 5th picture a near-duplicate (Bridge of Spies DVDScr, Quantum Leap):
 # at 59.94 Hz that is a 2-2-2-4 vsync cadence (judder, "lower fps than it should be"). The duplicates are fully coded
 # B- AND P-VOPs (no N-VOPs), so they cannot be dropped in the compressed domain. Fix: software decode -> fps (keeps
 # the frame grid if a frame is missing) -> decimate (drops the most similar picture of every 5) -> 23.976 MPEG-2,
@@ -191,9 +242,8 @@ RAWIN=""; if echo "$INFO" | $BB grep -qE '^Input #0, (hevc|h264|mpegvideo|mjpeg|
   case "$FR" in */*) TSX="N*${FR#*/}/${FR%/*}/TB";; *) TSX="N/$FR/TB";; esac
   RAWIN="-framerate $FR"; [ "$VOPT" = "-c:v copy" ] && VOPT="-c:v copy -bsf:v setts=ts=$TSX"; fi
 # VP9: hardware path rejects PLAY via raw TS (both use cases) -> software decode + MPEG-2 transcode (default branch)
-# Routing: the 4KOTT use case for everything (2026-11-28: on the DIVX/HD route the home UI kept redrawing over the
-# video, sound only; 1080p H.264 and 720p MPEG-2 play fine on 4KOTT). UB820_ROUTE=hd brings the old DIVX route back.
-MODE=--4k; [ "${UB820_ROUTE:-}" = hd ] && MODE=--hd
+# Routing (4KOTT or HD/DIVX): chosen per file after the audio setup, see "HD route" below.
+MODE=--4k
 # audio: map ALL audio tracks (max 4) so they can be switched live (ub820play ctl "audio <pid> <codec>");
 # each goes on PID 0x1100+i, copied when vcavsrv can take it, else transcoded to AC-3. The start track is $AT.
 AOPT="-an"; APL="--apid none"; DECOPT=""; AN=$(echo "$INFO" | $BB grep -c 'Stream #.*Audio:'); : > /tmp/ub820run.tracks
@@ -205,7 +255,8 @@ if [ "$AT" != none ] && [ "$AN" -gt 0 ]; then
   while [ $i -lt $AN ]; do
     AL=$(echo "$INFO" | $BB grep 'Stream #.*Audio:' | $BB sed -n "$((i+1))p")
     C=$(echo "$AL" | $BB sed -n 's/.*Audio: \([a-z0-9_]*\).*/\1/p')
-    LL=0; [ "$M4HW" != 1 ] && [ -f /tmp/ub820.lossless ] && [ -x ${UB820_LLBIN:-$BIN/vcavsrv.lossless} ] && LL=1   # DivX agent: no lossless build has the MPEG-4 patch
+    LL=0; [ "$M4HW" != 1 ] && [ -x ${UB820_LLBIN:-$BIN/vcavsrv.lossless} ] && case "$LLM:$C" in   # DivX agent: no lossless build has the MPEG-4 patch
+      on:*) LL=1;; auto:truehd) LL=$LLTHD;; auto:dts) LL=$LLDTS;; esac   # auto lossless (G4)
     case "$C" in
       dts)    if [ $LL = 1 ]; then X="copy"                 # patched vcavsrv: vcav 0x20+N -> AVD N
                 # DTS-HD MA decodes as s32p (24 bit) in ffmpeg; core/HRA as fltp. AVD 0x10 = DTS-HD MA, 5 = DTS core.
@@ -279,6 +330,68 @@ if [ "${USE_LL:-0}" = 1 ] && [ -z "${UB820_LLBIN:-}" ]; then
   elif [ -n "$LB" ] && [ -x $BIN/vcavsrv.ll_all ]; then LB=ll_all; fi
   [ -n "$LB" ] && [ -x $BIN/vcavsrv.$LB ] && UB820_LLBIN=$BIN/vcavsrv.$LB && echo "ub820run: lossless: $UB820_LLBIN" >&2
 fi
+# ---- HD route BEGIN (2026-11-30, findings/hd-route.md) ----
+# 4KOTT (--4k: SW_VIDEODL + play mode 8) tears the home UI down: at the use-case change gserver flips its buffers and
+# subovl has to retake plane 7 (the flash burst at every film start, findings/stock-trace.md). The HD route (--hd:
+# SW_DIVX + play mode 7 = the stock USB player's DIVX use case) keeps the home alive, and subovl owns plane 7 for the
+# whole play (loading black, then the transparent LOSD0), so the 2026-11-28 problem (home redrawn over the video) is
+# gone. On this route mocserver takes the audio coding and the HDMI video format from stream type 0x16 (STREAM_DIVX),
+# while vcavsrv reports under 0x19 (VIDEODL): measured 2026-11-30, 24p films stayed at 4K50P and DTS-HD MA showed
+# C:ddg/pcm. So the HD route runs a copy of the vcavsrv build it would use anyway with the stream type of its two
+# AUDIO reports 0x19 -> 0x16 (movne.w r8 @0x15936 per DSP event, movne r7 @0x16626 at AVD open; /tmp/vcavsrv.hd,
+# made per film below, every byte checked first), and ub820play reports its vf preset under 0x16 (UB820_VFTYPE).
+# vcavsrv's VIDEO reports stay on 0x19 (ignored on this route): typed, its first-picture report of a 1920x1040 film
+# ("fm12") switched 24p back to 4K50P (4KOTT does the same today). Result: 4K24P (also for 1040-line films),
+# lossless/AC-3 bitstream and seeks as on 4KOTT, home never Final'd. UB820_HDTY_OFF = other file offsets (tests;
+# all 9 report sites: 0x5802 0x5938 0x5b24 0x5d3c 0x6134 0x6626 0x6900 0x6b58 0x6c7a).
+# HD: <= 1920x1088, SDR, not hardware MPEG-4 (DivX path untested on this route). 4KOTT: anything bigger, HDR
+# (PQ / HLG / Dolby Vision; HEVC checked in its SPS), an unknown size or HEVC colour, hardware MPEG-4, or no typed
+# vcavsrv possible.
+# Overrides: UB820_ROUTE=hd|4k; /conf/ub820.no_hdroute or /tmp/ub820.no_hdroute (0-byte flags) = 4KOTT as before.
+# HEVC: this ffmpeg has no HEVC decoder, so its stream line shows "none" and no colour info unless the container
+# carries it (2001 and Backdraft are PQ and show nothing). 4KOTT signals HDR from vcavsrv's video reports (2001:
+# "fm15 cm9 eotf16"), which the HD route does not use, so an HDR film must not take it. hevc_vui looks for the VUI
+# colour description primaries 9 + transfer 16 (PQ) or 18 (HLG) + matrix 9 as a 24-bit pattern at any bit offset of
+# the SPS (hvcC extradata or Annex-B; emulation-prevention bytes removed; up to the next start code or 1 KB).
+# Prints sdr | PQ | HLG | "" (no SPS found = unknown = 4KOTT). Checked: 4 PQ files (2001, Akira, Apollo 13, Backdraft)
+# and 7 SDR x265 files classified right.
+hevc_vui(){ $FF -nostdin -loglevel error -i "$F" -map 0:v:0 -c copy -bsf:v dump_extra -frames:v 1 -f rawvideo - 2>/dev/null |
+  $BB head -c 65536 | $BB hexdump -v -e '1/1 "%02x "' | $BB awk '
+    BEGIN { split("0000 0001 0010 0011 0100 0101 0110 0111 1000 1001 1010 1011 1100 1101 1110 1111", q, " ") }
+    { for (i = 1; i < NF && n < 3; i++) if ($i == "42" && $(i+1) == "01" && (($(i-1) == "01" && $(i-2) == "00" && $(i-3) == "00") || $(i-5) == "21" || $(i-5) == "a1")) {
+        z = 0; s = ""
+        for (j = i + 2; j <= NF && j < i + 1024; j++) {
+          if (z >= 2 && $j == "01") break
+          if (z >= 2 && $j == "03") z = 0
+          else { if ($j == "00") z++; else z = 0; s = s $j }
+        }
+        bits = ""; for (k = 1; k <= length(s); k++) bits = bits q[index("0123456789abcdef", substr(s, k, 1))]
+        n++
+        if (bits ~ /000010010001000000001001/) p = "PQ"
+        else if (bits ~ /000010010001001000001001/ && p == "") p = "HLG"
+      } }
+    END { if (n) print (p == "" ? "sdr" : p) }'; }
+RTW=""
+if [ -n "${UB820_ROUTE:-}" ]; then [ "$UB820_ROUTE" = hd ] && MODE=--hd || MODE=--4k; RTW="UB820_ROUTE=$UB820_ROUTE"
+elif [ -f /conf/ub820.no_hdroute ] || [ -f /tmp/ub820.no_hdroute ]; then MODE=--4k; RTW="no_hdroute flag"
+elif ! [ "${W:-0}" -gt 0 ] 2>/dev/null || ! [ "${H:-0}" -gt 0 ] 2>/dev/null || [ "$W" -gt 1920 ] || [ "$H" -gt 1088 ]; then
+  MODE=--4k; RTW="${W:-?}x${H:-?}"
+elif echo "$VL" | $BB grep -qE 'smpte2084|arib-std-b67' || echo "$INFO" | $BB grep -q 'DOVI'; then
+  MODE=--4k; RTW="HDR (container)"
+elif [ "$M4HW" = 1 ]; then MODE=--4k; RTW="hardware MPEG-4"
+elif [ "$VC" = hevc ] && HVUI=$(hevc_vui) && [ "$HVUI" != sdr ]; then MODE=--4k; RTW="HEVC ${HVUI:-SPS not found}"
+else MODE=--hd; RTW="${W}x${H} SDR"; fi
+echo "ub820run: route ${MODE#--} ($RTW)" >&2
+# typed copy of a vcavsrv build: $1 = source, writes /tmp/vcavsrv.hd; fails (rc 1) unless all 9 bytes are as expected
+HDTY_OFF=${UB820_HDTY_OFF:-"0x5938 0x6626"}
+hd_typed(){ [ -r "$1" ] || return 1; $BB cp "$1" /tmp/vcavsrv.hd.new 2>/dev/null || return 1
+  for _o in $HDTY_OFF; do
+    [ "$($BB dd if=/tmp/vcavsrv.hd.new bs=1 skip=$((_o)) count=1 2>/dev/null | $BB hexdump -v -e '1/1 "%02x"')" = 19 ] || { $BB rm -f /tmp/vcavsrv.hd.new; return 1; }
+    printf '\026' | $BB dd of=/tmp/vcavsrv.hd.new bs=1 seek=$((_o)) conv=notrunc 2>/dev/null; done
+  for _o in $HDTY_OFF; do
+    [ "$($BB dd if=/tmp/vcavsrv.hd.new bs=1 skip=$((_o)) count=1 2>/dev/null | $BB hexdump -v -e '1/1 "%02x"')" = 16 ] || { $BB rm -f /tmp/vcavsrv.hd.new; return 1; }; done
+  $BB chmod 755 /tmp/vcavsrv.hd.new && $BB mv -f /tmp/vcavsrv.hd.new /tmp/vcavsrv.hd; }
+# ---- HD route END (part 1; part 2 at the vcavsrv bind mount) ----
 # DivX agent: hardware MPEG-4: -fflags +genpts before -i; the decoder's codec info gets the real size and rate
 if [ "$M4HW" = 1 ]; then DECOPT="$DECOPT $M4IN"
   case "$FPS" in 23.98) M4F=23.976;; 29.97|59.94|[0-9]*) M4F=$FPS;; *) M4F=25;; esac
@@ -406,7 +519,7 @@ VP=$(echo "$VL" | $BB sed -n 's/.*Video: [a-z0-9_]* (\([^)]*\)).*/\1/p'); [ -n "
 HDR=SDR; case "$VL" in *smpte2084*) HDR=HDR10;; *arib-std-b67*) HDR=HLG;; *", none,"*) HDR="";; esac   # none = pixel format unknown
 echo "$INFO" | $BB grep -q 'DOVI' && HDR="Dolby Vision"; [ -n "$HDR" ] && HDR=" $(printf '\302\267') $HDR"
 BR=$(echo "$INFO" | $BB sed -n 's/.*Duration:.*bitrate: \([0-9]*\) kb\/s.*/\1/p' | $BB head -1)
-VX=""; [ "${VOPT#-c:v copy}" = "$VOPT" ] && VX=" \302\273 converted to MPEG-2"
+VX=""; [ "${VOPT#-c:v copy}" = "$VOPT" ] && VX=" $(printf '\302\273') converted to MPEG-2"   # $(printf): a %s argument keeps \ooo literal
 SD="Subtitles: off"; [ "$SUBSEL" != none ] && SD="Subtitles: on"   # subovl shows the live /tmp/ub820sub.state instead
 T0=${F##*/}; T0=${T0%.*}
 printf '%s\nVideo: %s \302\267 %s \302\267 %s fps%s%s%s\n%s\n' "$T0" "$VN" "${RES%x*}$(printf '\303\227')${RES#*x}" "${FPS:-?}" "$HDR" \
@@ -418,8 +531,13 @@ echo "ub820run: video=$VC ${W}x${H} -> $CODEC ($( [ "${VOPT#-c:v copy}" != "$VOP
 # SCHED_IDLE did not help, pinning did: 0 dips in 60 s). UB820_FFRUN overrides the runlow options ("" = no pinning).
 FFR=${UB820_FFRUN-$( [ "${VOPT#-c:v copy}" != "$VOPT" ] && echo "-c 0x4")}   # transcode: all cores (pinned it fell behind)
 [ -n "$FFR" ] && [ -x $BIN/runlow ] && FFX="$BIN/runlow $FFR $FF"
+# ---- read-ahead buffer (2026-11-30, findings/readahead-buffer.md): ub820buf runs the streaming ffmpeg and keeps up to
+# UB820_BUFMB (default 96; capped at MemAvailable - 128 MB) of its output in RAM, so ffmpeg reads ~10-20 s ahead of
+# playback and Wi-Fi dips / the subtitle-extraction burst don't reach the decoder. Pass-through: no start or seek delay.
+# The seek helper and the session restarts use the same $FFX. Off: UB820_BUFMB=0 or /conf/ub820.nobuf.
+[ "${UB820_BUFMB:-96}" != 0 ] && [ -x $BIN/ub820buf ] && [ ! -f /conf/ub820.nobuf ] && FFX="$BIN/ub820buf ${UB820_BUFMB:-96} $FFX"
 [ -n "$SSO" ] && [ -n "${VOPTS:-}" ] && VOPT0=$VOPTS || VOPT0=$VOPT
-CMD="$FFX -hide_banner -loglevel error -nostdin $SSO $RAWIN $DECOPT -i \"\$F\" -map 0:v:0 $VOPT0 $AOPT -f mpegts -mpegts_flags +resend_headers -streamid 0:4113 -pcr_period 20 -$SNAP"
+CMD="$FFX -hide_banner -loglevel error -nostdin $SSO $RAWIN $DECOPT ${UB820_FFIN:-} -i \"\$F\" -map 0:v:0 $VOPT0 $AOPT -f mpegts -mpegts_flags +resend_headers -streamid 0:4113 -pcr_period 20 -$SNAP"
 [ -n "${UB820_TEE:-}" ] && CMD="$CMD | $BB head -c ${UB820_TEEMAX:-120000000} | $BB tee $UB820_TEE"   # test knob: capture what ub820play gets
 if [ -n "${UB820_DRY:-}" ]; then echo "$CMD | $PL --codec $CODEC $MODE $APL -"
   echo "subtitles: $SUBSEL ($BIN/ub820sub.sh start); overlay: ${SUBON:+$BIN/subovl --src-file /tmp/ub820sub.src $SUBOSD ${UB820_SUBOPT:-} &}"; exit 0; fi
@@ -432,7 +550,9 @@ stop_extract(){ [ -r $BIN/ub820sub.sh ] && $BB sh $BIN/ub820sub.sh stop 2>> /tmp
 # Runs for the whole playback (all renewal sessions); stopped before homerestore and on any exit. UB820_KEYS=0 = off.
 KEYPID=""
 start_keys(){ [ "${UB820_KEYS:-1}" != 0 ] && [ -x $BIN/ub820keys ] || return 0
-  $BIN/ub820keys --log /tmp/ub820keys.log --sub-key ${UB820_SUBKEY:-0x150} --block 0xa,0x125,${UB820_SUBKEY:-0x150} < /dev/null > /dev/null 2>&1 & KEYPID=$!; }   # subtitles key: POP-UP MENU (0x150) by default, the remote has no SUBTITLE key; UB820_SUBKEY=0x.. overrides (blocked from AM like PLAY/PLAYBACK INFO)
+  # HD route: the home is alive under the film, so OK / LEFT / RIGHT (pause, seek) must not also drive it (8 = the max)
+  KBLK_HD=""; [ "$MODE" = --hd ] && KBLK_HD=",0x82,0x87,0x88"
+  $BIN/ub820keys --log /tmp/ub820keys.log --sub-key ${UB820_SUBKEY:-0x150} --block 0xa,0x125,${UB820_SUBKEY:-0x150},0x85,0x86$KBLK_HD < /dev/null > /dev/null 2>&1 & KEYPID=$!; }   # subtitles key: POP-UP MENU (0x150) by default, the remote has no SUBTITLE key; UB820_SUBKEY=0x.. overrides (blocked from AM like PLAY/PLAYBACK INFO); UP/DOWN = subtitle delay +-0.25 s (2026-11-30), blocked too
 stop_keys(){ [ -n "$KEYPID" ] || return 0; kill "$KEYPID" 2>/dev/null
   # 24p agent, 2026-11-29: bounded wait. A ub820keys that ignored SIGTERM kept this script in wait for good, so the
   # home and output-clock restore never ran (0x1b stayed NTSC at the home screen). 3 s, then SIGKILL.
@@ -557,8 +677,9 @@ if [ -n "$SUBON" ] && $BB pidof subovl >/dev/null; then $BB killall subovl 2>/de
 [ -n "$SUBON" ] && : > /tmp/subovl.log         # one log per run (tmpfs)
 # subtitle switching: no stale source / message from an earlier run before the overlay starts
 : > /tmp/ub820sub.src; $BB rm -f /tmp/ub820osd.msg
-# HD mode: make the UI plane fully transparent so the video shows full screen (gserver restores it on the next redraw)
-[ "$MODE" = --hd ] && [ -x $BIN/flipclear ] && $BIN/flipclear >/dev/null 2>&1
+# HD mode: make the UI plane fully transparent so the video shows full screen (gserver restores it on the next redraw).
+# Not when subovl runs: it takes plane 7 itself (loading black), flipclear before it was one more picture change.
+[ "$MODE" = --hd ] && [ -z "$SUBON" ] && [ -x $BIN/flipclear ] && $BIN/flipclear >/dev/null 2>&1
 # Session renewal: vcavsrv allows ~300 transfers per session (~1.26 GB with 4 MiB writes). ub820play stops cleanly at
 # the limit with rc 12 and records its position; restart from there (a few seconds' gap, home routing restored between).
 # Experimental lossless passthrough: bind-mount the patched vcavsrv for this playback only (RAM; undone on exit/reboot)
@@ -590,6 +711,18 @@ elif [ "$V24" = 1 ] && [ -x "${UB820_V24BIN:-$BIN/vcavsrv.v24}" ]; then VBIN=${U
 [ "$V24" = 1 ] && [ -n "$(vcav_servers 2>/dev/null)" ] && { V24=0; PLPRE=""; VBIN=${VBIN%.24p}; [ "${USE_LL:-0}" = 1 ] || VBIN=""
   echo "ub820run: a vcavsrv is already running: 24p off for this play (59.94 Hz)" >&2; }
 [ "$V24" = 1 ] && echo "ub820run: 24p output for ${FPS} fps (vcavsrv 24p report + libavd out mode)" >&2
+# ---- vf-preset BEGIN (2026-11-30, findings/seek-polish.md §8): tell ub820play the film's MOC_VideoFormat so it can set
+# the HDMI mode before PLAY (as apl_bdv does for discs). 24p films only (25/50 and 30/60 already switch before PLAY
+# through the 0x1b clock family). Codes from vcavsrv's tables: 2160p 23.976 0xf / 24 0x10, 1080p 23.976 5 / 24 6.
+# UB820_VFPRE=0 = off.
+VFO=""; if [ "$V24" = 1 ] && [ "${UB820_VFPRE:-1}" != 0 ]; then
+  case "$FPS" in 24) _r=24;; *) _r=23;; esac
+  if [ "${W:-0}" -gt 1920 ] || [ "${H:-0}" -gt 1088 ]; then [ $_r = 24 ] && VFO="--vf 0x10" || VFO="--vf 0xf"
+  else [ $_r = 24 ] && VFO="--vf 6" || VFO="--vf 5"; fi
+  echo "ub820run: HDMI mode preset: $VFO" >&2
+  # with the mode set ahead, the warm-up restart is only needed when the preset did not reach 4K24P
+  [ -z "${UB820_WARMUP:-}" ] && export UB820_WARMUP=auto; fi
+# ---- vf-preset END ----
 # ---- 24p output END ----
 [ "$M4HW" = 1 ] && VBIN=$BIN/vcavsrv.m4   # DivX agent: hardware MPEG-4 (stock + MPEG-4 patch; lossless is off for these plays)
 # always drop a leftover bind mount first (a killed run skips cleanup; it would keep the old build for every later play)
@@ -597,12 +730,36 @@ elif [ "$V24" = 1 ] && [ -x "${UB820_V24BIN:-$BIN/vcavsrv.v24}" ]; then VBIN=${U
 # from an older session keeps its copy; new execs get whatever is mounted now.
 VREAL=$($BB readlink -f /usr/local/bin/vcavsrv); [ -n "$VREAL" ] || VREAL=/usr/local/bin/vcavsrv
 while $BB grep -q " $VREAL " /proc/mounts; do $BB umount -l "$VREAL" 2>/dev/null || break; done
+# ---- HD route (part 2): the typed copy of this play's vcavsrv (the build chosen above, else the stock one) ----
+if [ "$MODE" = --hd ]; then
+  # a vcavsrv server already up keeps its own (untyped) binary: the bind mount would not reach it
+  if [ -n "$(vcav_servers 2>/dev/null)" ]; then MODE=--4k; echo "ub820run: HD route: a vcavsrv is already running: route 4k" >&2
+  # 2026-11-30: a lossless build with the 24p bytes (vcavsrv.ll*.24p) under the DIVX report type gives sound but a
+  # black picture (TV/test demo clips: ll2_thd.24p, ll2_ma.24p, ll_all.24p; v24 and ll2_core are fine on HD). The same
+  # build on 4KOTT shows the picture, with lossless audio and 24p: route those films 4k. UB820_ROUTE=hd still forces HD.
+  elif [ "${UB820_ROUTE:-}" != hd ] && case "${VBIN##*/}" in vcavsrv.ll*.24p) true;; *) false;; esac; then
+    MODE=--4k; echo "ub820run: HD route: ${VBIN##*/} (lossless + 24p) shows no picture under the DIVX type: route 4k" >&2
+  elif hd_typed "${VBIN:-$VREAL}"; then
+    echo "ub820run: HD route: vcavsrv.hd = $($BB basename "${VBIN:-$VREAL}") with report type 0x16 (STREAM_DIVX)" >&2
+    VBIN=/tmp/vcavsrv.hd; export UB820_VFTYPE=${UB820_VFTYPE:-0x16}
+    # ub820play's teardown "neutral VideoFormat" report goes to type 0x19 only, so the 0x16 table keeps the last HD
+    # film's 24p format, and the next HD start re-applied it at vcavsrv's AVD open (seen 2026-11-30: 4K24P before the
+    # preset, no settle wait). Neutral placeholder (3 = 1080) under 0x16 first; at the home screen this changes nothing.
+    [ -x $BIN/mocreport ] && $BIN/mocreport 0 0x16 0x98=3 0x10=3 >/dev/null 2>&1
+  else MODE=--4k; echo "ub820run: HD route: no typed vcavsrv possible (${VBIN:-$VREAL}): route 4k" >&2; fi
+fi
 if [ -n "$VBIN" ]; then
   $BB mount --bind "$VBIN" /usr/local/bin/vcavsrv
   echo "ub820run: vcavsrv = ${VBIN##*/} (bind mount)" >&2
 fi
 BASE=${SS:-0}; N=0
 $BB rm -f /tmp/ub820run.nohome
+# slow-input hint (ub820play slow_check, 2026-11-30): once per film -> clear its marker here (renewals and seeks keep
+# it). A software video transcode is CPU-bound, so "Network too slow" would be wrong there: hint off.
+# Test knob: UB820_FFIN = extra ffmpeg input options for the start and in-session seeks (e.g. "-readrate 0.7" = a slow input).
+$BB rm -f /tmp/ub820run.slowwarn
+$BB rm -f /tmp/ub820sub.delay      # subtitle delay nudge (UP/DOWN, ub820keys -> subovl): per film, kept over seeks
+[ "${VOPT#-c:v copy}" = "$VOPT" ] && export UB820_SLOWMSG=""
 printf '%s\n%s\n%s\n' "$F" "$AT" "$STARG" > /tmp/ub820run.cur
 # duration (s) for the web remote's progress bar and seek clamp
 echo "$INFO" | $BB sed -n 's/.*Duration: \([0-9]*\):\([0-9]*\):\([0-9.]*\),.*/\1 \2 \3/p' | $BB head -1 | $BB awk '{printf "%.1f\n", $1*3600+$2*60+$3}' > /tmp/ub820run.dur
@@ -647,9 +804,13 @@ while :; do
   start_subs                      # one overlay per player session: it exits/clears when this session's player is done
   # seek-polish: the in-session seek template (UB820_FASTSEEK=0 = off: seeks restart the whole session as before)
   if [ "${UB820_FASTSEEK:-1}" != 0 ]; then
-    printf '%s\n%s\n%s\n%s\n' "$F" "$FFX -hide_banner -loglevel error -nostdin $NAS -ss @SS@ $RAWIN $DECOPT -i \"\$F\" -map 0:v:0 ${VOPTS:-$VOPT} $AOPT -f mpegts -mpegts_flags +resend_headers -streamid 0:4113 -pcr_period 20 -$SNAP" "$$" "aswitch=${UB820_ASWITCH:-reopen}" > /tmp/ub820run.seekcmd
+    printf '%s\n%s\n%s\n%s\n' "$F" "$FFX -hide_banner -loglevel error -nostdin $NAS -ss @SS@ $RAWIN $DECOPT ${UB820_FFIN:-} -i \"\$F\" -map 0:v:0 ${VOPTS:-$VOPT} $AOPT -f mpegts -mpegts_flags +resend_headers -streamid 0:4113 -pcr_period 20 -$SNAP" "$$" "aswitch=${UB820_ASWITCH:-reopen}" > /tmp/ub820run.seekcmd
   fi
-  eval "$CMD" | $BB env $PLPRE $PL --codec $CODEC $MODE $APL ${UB820_PLAYOPT:-} -   # 24p agent: $PLPRE (24p output block)
+  # 2026-11-30: when the player is gone, end the read-ahead buffer(s) too. ub820buf exits by itself only when nobody
+  # reads the pipe any more; a process still holding it (vcavsrv inherited it) kept this script waiting here for 15 min
+  # after a HOME stop: no home screen (black), ub820keys still hooked. The pipeline's exit status stays the player's.
+  eval "$CMD" | { $BB env $PLPRE $PL --codec $CODEC $MODE $APL $VFO ${UB820_PLAYOPT:-} -; _rc=$?   # 24p agent: $PLPRE (24p output block)
+    for _p in $($BB pidof ub820buf); do kill "$_p" 2>/dev/null; done; exit $_rc; }
   RC=$?; N=$((N+1))
   # seek-polish: in-session seeks moved the film position: the base file is the truth now
   $BB rm -f /tmp/ub820run.seekcmd; _b=$($BB cat /tmp/ub820run.base 2>/dev/null); [ -n "$_b" ] && BASE=$_b
@@ -697,7 +858,7 @@ while :; do
   BASE=$($BB awk -v b="$BASE" -v p="$POS" 'BEGIN{printf "%.3f", b+p}')
   echo "ub820run: renewing session at ${BASE}s" >&2
   CMD="$FFX -hide_banner -loglevel error -nostdin $NAS -ss $BASE $RAWIN $DECOPT -i \"\$F\" -map 0:v:0 ${VOPTS:-$VOPT} $AOPT -f mpegts -mpegts_flags +resend_headers -streamid 0:4113 -pcr_period 20 -$SNAP"
-  [ "$MODE" = --hd ] && [ -x $BIN/flipclear ] && $BIN/flipclear >/dev/null 2>&1
+  [ "$MODE" = --hd ] && [ -z "$SUBON" ] && [ -x $BIN/flipclear ] && $BIN/flipclear >/dev/null 2>&1
 done
 # ---- resume points + next episode BEGIN (part 2): record the position, then maybe chain to the next episode ----
 rs_save

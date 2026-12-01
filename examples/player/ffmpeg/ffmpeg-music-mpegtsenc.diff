@@ -1,0 +1,21 @@
+--- a/libavformat/mpegtsenc.c
++++ b/libavformat/mpegtsenc.c
+@@ -362,6 +362,9 @@
+     case AV_CODEC_ID_MPEG2VIDEO:
+         stream_type = STREAM_TYPE_VIDEO_MPEG2;
+         break;
++    case AV_CODEC_ID_PCM_BLURAY: /* ub820 music: BD LPCM (0x80) in plain 188-byte TS, as in m2ts mode */
++        stream_type = 0x80;
++        break;
+     case AV_CODEC_ID_MPEG4:
+         stream_type = STREAM_TYPE_VIDEO_MPEG4;
+         break;
+@@ -2189,7 +2192,7 @@
+             ts_st->dvb_ac3_desc = dvb_ac3_desc;
+         }
+         av_free(hdr);
+-    } else if (st->codecpar->codec_id == AV_CODEC_ID_PCM_BLURAY && ts->m2ts_mode) {
++    } else if (st->codecpar->codec_id == AV_CODEC_ID_PCM_BLURAY) { /* ub820 music: one LPCM frame per PES in plain TS too */
+         mpegts_write_pes(s, st, buf, size, pts, dts,
+                          pkt->flags & AV_PKT_FLAG_KEY, stream_id);
+         return 0;

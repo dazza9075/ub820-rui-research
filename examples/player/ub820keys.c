@@ -99,7 +99,7 @@ static void wts(void){
 static long now_ms(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000L + t.tv_nsec / 1000000; }
 
 /* ---------------------------------------------------------------- key table (AM key codes, verified by LAN injection) */
-enum { A_NONE, A_TOGGLE, A_PAUSE, A_RESUME, A_STOP, A_SEEK_S, A_SEEK_B, A_AUDIO, A_INFO, A_SUB };
+enum { A_NONE, A_TOGGLE, A_PAUSE, A_RESUME, A_STOP, A_SEEK_S, A_SEEK_B, A_AUDIO, A_INFO, A_SUB, A_SUBDLY };
 struct key { unsigned code; const char* name; int act; int dir; };
 static const struct key KEYS[] = {
     { 0x06,    "PAUSE",       A_TOGGLE, 0 }, { 0x0a, "PLAY", A_RESUME, 0 }, { 0x82, "OK", A_TOGGLE, 0 },
@@ -117,8 +117,8 @@ static const struct key KEYS[] = {
     { 0x8001f, "SEARCH_REV4", A_SEEK_B, -1 }, { 0x80020, "SEARCH_REV5", A_SEEK_B, -1 },
     { 0x33,    "AUDIO",       A_AUDIO,  0 }, { 0x125, "PLAYBACK_INFO", A_INFO, 0 },
     { SUB_KEY, "SUBTITLE",    A_SUB,    0 },     /* code replaceable with --sub-key (key_find) */
-    /* logged only */
-    { 0x85, "UP", A_NONE, 0 }, { 0x86, "DOWN", A_NONE, 0 }, { 0x80, "MENU", A_NONE, 0 }, { 0x9b, "TITLE", A_NONE, 0 },
+    { 0x85,    "UP",          A_SUBDLY, 1 }, { 0x86, "DOWN", A_SUBDLY, -1 },   /* subtitle delay +-0.25 s (2026-11-30) */
+    /* logged only */ { 0x80, "MENU", A_NONE, 0 }, { 0x9b, "TITLE", A_NONE, 0 },
     { 0x150, "POPUP_MENU", A_NONE, 0 }, { 0x140, "BLUE?", A_NONE, 0 }, { 0x141, "RED", A_NONE, 0 },
     { 0x142, "GREEN?", A_NONE, 0 }, { 0x143, "YELLOW?", A_NONE, 0 },
 };
@@ -300,6 +300,25 @@ static void do_sub(void){
         execve(av[0], av, envp); _exit(127); }
     wts(); w(p > 0 ? "subtitles: next\n" : "subtitles: fork failed\n");
 }
+/* ---------------------------------------------------------------- subtitle delay nudge (2026-11-30) */
+/* UP = subtitles 0.25 s later, DOWN = 0.25 s earlier (UB820_SUBSTEP ms overrides the step); /tmp/ub820sub.delay holds the
+ * total (subovl re-reads it at once); ub820run.sh clears it at each film start, seeks keep it. Only with subtitles on. */
+#define SUBDLY "/tmp/ub820sub.delay"
+static void do_subdelay(int dir){
+    char b[64];   /* ub820sub.src = the file subovl shows; "" or "\n" = subtitles off */
+    if(read_file("/tmp/ub820sub.src", b, sizeof b) <= 0 || b[0] == '\n' || b[0] == 0){ msg_write("Subtitles are off (POP-UP MENU turns them on)"); return; }
+    double d = read_file(SUBDLY, b, sizeof b) > 0 ? strtod(b, 0) : 0; if(!(d >= -30 && d <= 30)) d = 0;
+    const char* e = getenv("UB820_SUBSTEP"); double step = e && atoi(e) > 0 ? atoi(e) / 1000.0 : 0.25;
+    d += dir * step; if(d > 30) d = 30; if(d < -30) d = -30; d = (double)(long)(d * 1000 + (d < 0 ? -0.5 : 0.5)) / 1000;
+    if(d > -0.0005 && d < 0.0005) d = 0;
+    snprintf(b, sizeof b, "%.3f\n", d);
+    char k[64]; snprintf(k, sizeof k, "%s.k", SUBDLY);
+    int fd = open(k, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if(fd >= 0){ write(fd, b, strlen(b)); close(fd); rename(k, SUBDLY); }
+    char m[96];
+    if(d == 0) snprintf(m, sizeof m, "Subtitle delay: 0 (UP = later, DOWN = earlier)");
+    else snprintf(m, sizeof m, "Subtitle delay: %+.2f s (%s)", d, d > 0 ? "later" : "earlier");
+    msg_write(m); wts(); w(m); w("\n");
+}
 /* ---------------------------------------------------------------- skip-time display + next-episode prompt (2026-11-29) */
 #define SEEKOSD "/tmp/ub820osd.seek"
 #define PROMPT  "/tmp/ub820run.prompt"
@@ -378,6 +397,7 @@ static void on_key(unsigned code, unsigned type){
     case A_AUDIO:  do_audio(); break;
     case A_INFO:   do_info(); break;
     case A_SUB:    do_sub(); break;
+    case A_SUBDLY: do_subdelay(k->dir); break;
     case A_SEEK_S: case A_SEEK_B:
         if(!seek_pending){ seek_pending = 1; seek_delta = 0; seek_from = film_pos(); }
         seek_delta += k->dir * (k->act == A_SEEK_S ? o_seek : o_bigseek);

@@ -858,6 +858,20 @@ static void hms(double t, char* o, size_t cap){
 static int info_wanted(void){ struct stat sb; return stat(INFO_FLAG, &sb) == 0 && realnow() - (sb.st_mtim.tv_sec + sb.st_mtim.tv_nsec * 1e-9) < INFO_SECS; }
 /* track-switch feedback (ub820keys / ub820sub.sh / media.cgi write it): shown for MSG_SECS after it was written */
 #define MSG_FILE "/tmp/ub820osd.msg"
+/* subtitle delay nudge (2026-11-30): /tmp/ub820sub.delay = seconds, + = subtitles later; written by ub820keys (UP /
+ * DOWN during playback), cleared by ub820run.sh at each film start. Re-read when its mtime changes; +-30 s max. */
+#define DELAY_FILE "/tmp/ub820sub.delay"
+static double sub_delay(void){
+    static struct timespec mt; static double v; struct stat sb;
+    if(stat(DELAY_FILE, &sb) != 0){ v = 0; mt.tv_sec = 0; mt.tv_nsec = 0; return 0; }
+    if(sb.st_mtim.tv_sec != mt.tv_sec || sb.st_mtim.tv_nsec != mt.tv_nsec){
+        mt = sb.st_mtim; char b[32]; int fd = open(DELAY_FILE, O_RDONLY | O_CLOEXEC), n = fd >= 0 ? (int)read(fd, b, sizeof b - 1) : -1;
+        if(fd >= 0) close(fd);
+        double d = 0; if(n > 0){ b[n] = 0; d = strtod(b, 0); } if(!(d >= -30 && d <= 30)) d = 0;
+        if(d != v) lg("subtitle delay %+.2f s", d);
+        v = d; }
+    return v;
+}
 #define MSG_SECS 4
 static int msg_get(char* b, int cap){
     struct stat sb; if(stat(MSG_FILE, &sb) != 0) return 0;
@@ -1070,7 +1084,7 @@ int main(int argc, char** argv){
         double t = -1, film = 0;
         if(show){
             double ex = (playing && anchor_pos > 0) ? now - anchor_t : 0; if(ex < 0) ex = 0; if(ex > 1.5) ex = 1.5;
-            film = read_base() + anchor_pos + ex; t = film + O.offset;
+            film = read_base() + anchor_pos + ex; t = film + O.offset - sub_delay();   /* sub_delay: UP/DOWN nudge */
             /* seek-polish: the session's first picture = the position moves (pos 0 until then) */
             if(!first_show && !st.sync && (st.pos > 0.05 || paused)){ first_show = now; seek_session = read_base() > 1.0; }
         }

@@ -255,6 +255,7 @@ static struct {
     int inflight_set;     /* --max-inflight given: no automatic clamp */
     int watchdog;         /* seconds without main-loop progress before the watchdog fires; 0 = off */
     int width, height, fps1000;
+    int vfpre;            /* --vf CODE: MOC_VideoFormat to report before PLAY (HDMI mode set ahead, like the disc path) */
 } O;
 
 static const char USAGE[] =
@@ -287,7 +288,7 @@ static int parse_args(int argc, char** argv){
                                                               * (drain_events) removes the old 300-transfer stall;
                                                               * UB820_DRAIN=0 restores the 300 cap */
     if(getenv("UB820_DRAIN") && !atoi(getenv("UB820_DRAIN"))) O.max_writes = SESSION_XFERS; O.max_inflight = 2; O.watchdog = 20;
-    O.width = 1920; O.height = 1080; O.fps1000 = 24000;
+    O.width = 1920; O.height = 1080; O.fps1000 = 24000; O.vfpre = -1;
     for(int i = 1; i < argc; i++){
         const char* a = argv[i];
         if(a[0] != '-' || !strcmp(a, "-")){
@@ -336,6 +337,7 @@ static int parse_args(int argc, char** argv){
             O.width = (int)w; O.height = (int)h; }
         else if(!strcmp(name, "--fps")){ char* e; double d = strtod(val, &e);
             if(e == val || *e || d < 1 || d > 240){ LOG1(LV_ERR, "--fps must be 1..240"); return -1; } O.fps1000 = (int)(d * 1000 + 0.5); }
+        else if(!strcmp(name, "--vf") && !parse_num(val, &n) && n > 0 && n < 0x40) O.vfpre = (int)n;
         else { lo("bad option or value: "); lo(name); lo(" "); lo(val); lend(LV_ERR); return -1; }
     }
     if(!O.input){ write_all(2, USAGE, sizeof USAGE - 1); return -1; }
@@ -605,7 +607,8 @@ static struct {
      * first session takes the switch, then an in-session restart at the start position (warmup_fire), timed so its
      * picture comes UB820_SYNCHOLD ms (5000) after the last 0xef change. (Pausing failed: PAUSE_OFF -1 there.) */
     int sync_on, ef_last; long long ef_change_ms, sync_t0, ef_poll_ms;
-    int warm, warm_apid, warm_acodec, warm_fired; long long warm_due, warm_fired_t;   /* warm-up start (see warmup_*) */              /* reopen_wait: the first new picture after a reopen is still to come */
+    int warm, warm_apid, warm_acodec, warm_fired; long long warm_due, warm_fired_t;   /* warm-up start (see warmup_*) */
+    int slow_s, slow_partials, slow_done, partials; long long slow_t;   /* slow-input hint (slow_check) */              /* reopen_wait: the first new picture after a reopen is still to come */
 } P;
 enum { STG_INIT, STG_CONNECT, STG_OPEN, STG_FEED, STG_TEARDOWN };   /* watchdog stages */
 static void hb(int stage);
@@ -860,6 +863,8 @@ static moc1_t MOC_UnmapStreamWidget; static mocsz_t MOC_ChangeSizeStreamWidget;
 static mocattr_t MOC_SetMonitorAttributes, MOC_SetOSDAttributes;
 static rpcs_t RPC_start_; static rpce_t RPC_end_;
 static mocattr_t MOC_GetMonitorAttributes;
+typedef int (*mocrep_t)(int, int, uint16_t*, int, const char*, const char*, int);
+static mocrep_t MOC_ReportStreamAttributes;
 static int moc_mapped, moc_pm_set;
 
 static void moclog(const char* what, int rc){
@@ -877,6 +882,7 @@ static int moc_load(void){
     MOC_SetMonitorAttributes   = (mocattr_t)dlsym(m, "_MOC_SetMonitorAttributes");
     MOC_SetOSDAttributes       = (mocattr_t)dlsym(m, "_MOC_SetOSDAttributes");
     MOC_GetMonitorAttributes   = (mocattr_t)dlsym(m, "_MOC_GetMonitorAttributes");   /* sync hold (optional) */
+    MOC_ReportStreamAttributes = (mocrep_t) dlsym(m, "_MOC_ReportStreamAttributes"); /* --vf pre-set (optional) */
     void* rp = dlopen("librpc.so", RTLD_NOW | RTLD_GLOBAL);      /* libmoc's DT_NEEDED: already loaded */
     RPC_start_ = (rpcs_t)dlsym(rp ? rp : RTLD_DEFAULT, "RPC_start");
     RPC_end_   = (rpce_t)dlsym(rp ? rp : RTLD_DEFAULT, "RPC_end");
@@ -1236,6 +1242,7 @@ static int write_block(void){
     drain_events();
     hb(STG_FEED);
     int n = (int)BLK.len;
+    if(BLK.len + TS_PKT <= BLK.cap && !input_done()) P.partials++;   /* early write of a block the input did not fill */
     int r = VcAvWrite(P.s, BLK.b, n);
     hb(STG_FEED);
     if(r != n){ lo("VcAvWrite("); lo_i(n); lo(") -> "); lo_i(r); lo(" (vcavsrv gone?)"); lend(LV_ERR); return -1; }
@@ -1281,6 +1288,52 @@ static void wait_events(int want_input, long ms){
     if(want_input && FD_ISSET(IN.fd, &rf)) input_read();
     if(g_ctl_fd >= 0 && FD_ISSET(g_ctl_fd, &rf)) ctl_poll();
 }
+
+/* ---- slow-input hint BEGIN (2026-11-30): the input cannot keep up (high-bitrate film over a slow link: lead stuck
+ * near or below 0, partial early writes, ABB underflows; ROADMAP "high-bitrate 4K over Wi-Fi"). Once per film, an
+ * on-screen hint through the OSD message file (subovl shows it 4 s). Sampled once a second while playing: a second
+ * counts when the lead is < 0.5 s and the block is still filling from the input (not the decoder's in-flight gate);
+ * any other second clears the count. Fires after UB820_SLOWSECS (8) such seconds in a row with >= 2 early partial
+ * writes among them. (A high-bitrate 4K film on a good link sits at lead 1.3-2 s, bounded by the decoder's ~9 MiB
+ * ring, with ~1 MB writes: that must not count.) Not in the first 15 s after PLAY / a reopen (seek, warm-up restart) / an audio switch, not while paused or
+ * at the end of the input. While the subtitle extractor runs, 60 s in a row are needed (sub_extracting). Once per film: the marker UB820_SLOWMARK (/tmp/ub820run.slowwarn), which the launcher
+ * clears at each film start (renewals and seek restarts keep it). UB820_SLOWMSG = the text ("" = off). */
+/* the subtitle extractor (ub820sub.sh -> subdump) is running: it reads the same file, up to 3x real time for its first
+ * ~45 s (90 s ahead of the playhead), so a high-bitrate film starves for that long on any link (2026-11-30: Oppenheimer
+ * 4K + PGS, old and new smbfs alike). That burst must not count as "network too slow". */
+static int sub_extracting(void){
+    char b[64]; int fd = open("/tmp/ub820sub.pid", O_RDONLY | O_CLOEXEC); if(fd < 0) return 0;
+    int n = (int)read(fd, b, sizeof b - 1); close(fd); if(n <= 0) return 0; b[n] = 0;
+    int pid = atoi(b); if(pid <= 1) return 0;
+    char p[48]; snprintf(p, sizeof p, "/proc/%d/comm", pid);
+    fd = open(p, O_RDONLY | O_CLOEXEC); if(fd < 0) return 0;
+    n = (int)read(fd, b, sizeof b - 1); close(fd); if(n <= 0) return 0; b[n] = 0;
+    return !strncmp(b, "subdump", 7);
+}
+static void slow_check(long long now){
+    if(now - P.slow_t < 1000) return;
+    P.slow_t = now;
+    if(P.slow_done || P.state != ST_PLAYING || P.paused || !P.presenting || P.warm || P.sync_on || P.sw_pending ||
+       input_done() || now - P.t_play < 15000 || !P.wpcr_valid){ P.slow_s = 0; return; }
+    long long ld = lead45();
+    int filling = BLK.len + TS_PKT <= BLK.cap;
+    if(ld < 45000 / 2 && filling){ if(!P.slow_s) P.slow_partials = P.partials; P.slow_s++; }
+    else { P.slow_s = 0; return; }
+    int secs = 8; { const char* e = getenv("UB820_SLOWSECS"); if(e && atoi(e) > 0) secs = atoi(e); }
+    if(P.slow_s >= secs && secs < 60 && sub_extracting()) secs = 60;   /* subtitle extraction burst: 60 s in a row */
+    if(P.slow_s < secs || P.partials - P.slow_partials < 2) return;
+    P.slow_done = 1;
+    const char* m = getenv("UB820_SLOWMSG"); if(!m) m = "Network too slow for this file";
+    const char* mk = getenv("UB820_SLOWMARK"); if(!mk) mk = "/tmp/ub820run.slowwarn";
+    lo("SLOW INPUT: lead "); lo_t(ld); lo(" s, below 0.5 s for "); lo_i(P.slow_s); lo(" s, "); lo_i(P.partials - P.slow_partials);
+    lo(" early partial writes");
+    if(!*m){ lo(" (hint off)"); lend(LV_WARN); return; }
+    if(*mk && access(mk, F_OK) == 0){ lo(" (hint already shown for this film)"); lend(LV_WARN); return; }
+    lo(": on-screen hint"); lend(LV_WARN);
+    osd_msg(m);
+    if(*mk){ int fd = open(mk, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if(fd >= 0) close(fd); }
+}
+/* ---- slow-input hint END ---- */
 
 /* Should the current block go out now? Implements PCR pacing + the in-flight gate. */
 static int ready_to_write(void){
@@ -1400,7 +1453,518 @@ static int reopen_now(void){
     return 0;
 }
 /* ---- seek-polish END ---- */
+/* ======================================================================================================== */
+/* JUKEBOX mode (2026-11-30, findings/jukebox.md): audio-only playback of raw PCM without vcavsrv.           */
+/*   ub820play --jukebox [--ctl P] [--status P] [--rate 48000|44100] <pcm-fifo | file | ->                   */
+/* Input: s16le stereo PCM. What the stock USB player does for WAV (libmpc mpc_fmd_Start_lpcm / _wav and     */
+/* fmpsrv's MP3 player), done by this process:                                                               */
+/*   libavd: AVD_Init, AVD_Open(ch0, JUKEBOX 0x20), AVD_InitFS(fs), AVD_SetEndianType({1,1} = WAV),          */
+/*           AVD_StartJukebox(h, {a_type 0x14 = LPCM, fs, course, fs, ch code 2, quant code 1}, NORMAL, 100); */
+/*   transport (vcavsrv's vc_rtsc ioctls, ES unit type 5 = 0x800 B as the stock FLAC rtsc path):            */
+/*           rtsc bufN (alloc type {0,0,5,0,0}) -> chN path -> stout00 -> /dev/dtv/tdavav0 (0x301 -> 0x501)  */
+/*           -> AVD ch0 audio bit buffer; completions come back on an EV queue;                              */
+/*   pause / resume = AVD_ControlJukebox(h, 1 / 0, 100); a "reopen" (next / seek) drops the queued audio     */
+/*   (TermPortWrite + ClearBuffer + Stop/StartJukebox) and keeps the process, MOC binding and HDMI mode.     */
+/* Same ctl / status protocol as the film path (state= pos= seek=G:ok rc=), so ub820music.sh, media.cgi and  */
+/* the admin CGI see a normal "ub820play". Exit codes: 0 end/stop, 3 libs, 20 AVD open, 21 jukebox start,    */
+/* 22 rtsc/TDAV setup, 23 no drain (the decoder never took the audio: the caller falls back), 24 input.      */
+/* ======================================================================================================== */
+#define AVD_OK            0xa0010000u
+#define JB_UNIT           0x800              /* rtsc unit for ES type 5 */
+#define RTSC_BUF_ALLOC    0x4014d001u
+#define RTSC_BUF_INFO     0x4008d003u
+#define RTSC_BUF_WRITE    0x4030d006u
+#define RTSC_BUF_CLEAR    0x401cd007u
+#define RTSC_CH_OPEN      0xc008d202u
+#define RTSC_CH_START     0x0000d201u
+#define RTSC_CH_PATH0     0x4008d204u
+#define RTSC_CH_PATH      0x4014d206u
+#define RTSC_STOUT_OPEN   0xc008d302u
+#define RTSC_STOUT_MODE   0x400cd303u
+#define RTSC_STOUT_FEED   0x4024d307u
+#define RTSC_STOUT_TERM   0x0000d308u
+#define TDAV_GETPROP      0x400c5d01u
+#define TDAV_SETPROP      0x800c5d02u
+#define TDAV_CONTROLPS    0x800c5d0bu
+typedef int (*jb_v_t)(void);
+typedef int (*jb_open_t)(int*, int, int);
+typedef int (*jb_h_t)(int);
+typedef int (*jb_hi_t)(int, int);
+typedef int (*jb_hp_t)(int, void*);
+typedef int (*jb_start_t)(int, void*, int, int);
+typedef int (*jb_ctl_t)(int, int, int);
+typedef int (*jb_poll_t)(int, int, int, int, int, void*);
+typedef int (*ev_create_t)(int*, int, int, int);
+typedef int (*ev_fd_t)(int, int*);
+typedef int (*ev_msg_t)(int, void*);
+typedef int (*ev_q_t)(int);
+typedef int (*pth_create_t)(void*, void*, void* (*)(void*), void*);
+typedef int (*pth_join_t)(unsigned long, void**);
+static struct {
+    jb_v_t Init; jb_open_t Open; jb_h_t Close, StopJukebox; jb_hi_t InitFS, SendFinish; jb_hp_t GetInitFS, SetEndianType,
+    GetRWPointer, GetABBSize, ResourceAlloc_p; jb_start_t StartJukebox; jb_ctl_t ControlJukebox; jb_poll_t PollEvent;
+    jb_h_t ResourceFree; ev_create_t EvCreate; ev_fd_t EvFd; ev_msg_t EvMsg; ev_q_t EvDestroy;
+    pth_create_t PthCreate; pth_join_t PthJoin;
+} AV;
+static struct {
+    int h, ch, opened, started, paused, rate, fsenum, evid, ev_on;
+    int buf, ch_fd, stout, tdav, q, qfd;    /* fds; q = EV queue id */
+    uint32_t bufid, stoutid, chid, ring; uint32_t tdav_orig[3]; int tdav_set;
+    unsigned long long written, submitted, consumed;     /* bytes, absolute ring positions */
+    unsigned long long gen_base;                         /* ring position where the current generation starts */
+    int inflight; uint32_t qlen[8]; int qh, qt;
+    int in_fd, in_eof, gen, finish_sent, done_ok;
+    uint8_t* stage; int slen;                            /* input staging (multiple of JB_UNIT before it goes in) */
+    long long t_first, play_ms_acc, play_t0;             /* wall clock of the current generation while running */
+    uint32_t rp_last, rp_base; int rp_ok, rp_idx, rp_moved, calibrated; uint32_t abb_size;
+    long long last_status, last_log, last_progress, t_start, t_gen;
+    const char* seek_res; int seek_gen; const char* reason; int rc, moc_routed; long long xfers;
+    volatile uint32_t ev_w[3]; volatile int ev_cnt, ev_quit;
+    int lead_ms;
+} J;
+
+static void jb_path(char* o, const char* pre, int i){ size_t n = strlen(pre); memcpy(o, pre, n); if(i >= 10) o[n++] = (char)('0' + i / 10); o[n++] = (char)('0' + i % 10); o[n] = 0; }
+static int jb_ioc(int fd, unsigned cmd, void* arg, const char* what){
+    int r = ioctl(fd, cmd, arg);
+    if(r != 0){ lo("jukebox: "); lo(what); lo(" ioctl "); lo_x(cmd); lo(" failed: "); lo_i(r); lo(" errno "); lo_i(errno); lend(LV_WARN); }
+    return r;
+}
+static int jb_load(void){
+    if(!dlopen("libpthread.so.0", RTLD_NOW | RTLD_GLOBAL)){ lo("dlopen libpthread: "); lo(dlerror()); lend(LV_ERR); return -1; }
+    void* a = dlopen("libavd.so", RTLD_NOW | RTLD_GLOBAL);
+    if(!a) a = dlopen("/usr/dtvrec/lib/libavd.so", RTLD_NOW | RTLD_GLOBAL);
+    if(!a){ lo("dlopen libavd: "); lo(dlerror()); lend(LV_ERR); return -1; }
+    void* e = dlopen("libev.so", RTLD_NOW | RTLD_GLOBAL);
+    if(!e) e = dlopen("/usr/dtvrec/lib/libev.so", RTLD_NOW | RTLD_GLOBAL);
+    if(!e){ lo("dlopen libev: "); lo(dlerror()); lend(LV_ERR); return -1; }
+#define JBSYM(f, h, n) do{ *(void**)&f = dlsym(h, n); if(!f){ lo("dlsym "); lo(n); lend(LV_ERR); return -1; } }while(0)
+    JBSYM(AV.Init, a, "AVD_Init"); JBSYM(AV.Open, a, "AVD_Open"); JBSYM(AV.Close, a, "AVD_Close");
+    JBSYM(AV.InitFS, a, "AVD_InitFS"); JBSYM(AV.GetInitFS, a, "AVD_GetInitFS"); JBSYM(AV.SetEndianType, a, "AVD_SetEndianType");
+    JBSYM(AV.StartJukebox, a, "AVD_StartJukebox"); JBSYM(AV.StopJukebox, a, "AVD_StopJukebox");
+    JBSYM(AV.ControlJukebox, a, "AVD_ControlJukebox"); JBSYM(AV.SendFinish, a, "AVD_SendFinish");
+    JBSYM(AV.GetRWPointer, a, "AVD_GetRWPointer"); JBSYM(AV.GetABBSize, a, "AVD_GetABBSize");
+    JBSYM(AV.ResourceAlloc_p, a, "AVD_Resource_Alloc"); JBSYM(AV.ResourceFree, a, "AVD_Resource_Free");
+    JBSYM(AV.PollEvent, a, "AVD_PollEvent");
+    JBSYM(AV.EvCreate, e, "EV_create_queue_auto_id"); JBSYM(AV.EvFd, e, "EV_get_queue_fd");
+    JBSYM(AV.EvMsg, e, "EV_get_message"); JBSYM(AV.EvDestroy, e, "EV_destroy_queue");
+    JBSYM(AV.PthCreate, RTLD_DEFAULT, "pthread_create"); JBSYM(AV.PthJoin, RTLD_DEFAULT, "pthread_join");
+#undef JBSYM
+    /* libavd printf()s its [AVD STATE] lines: line-buffer libc's stdout so they reach the log as they happen */
+    { void** so = (void**)dlsym(RTLD_DEFAULT, "stdout"); int (*sv)(void*, char*, int, size_t) = (int (*)(void*, char*, int, size_t))dlsym(RTLD_DEFAULT, "setvbuf");
+      if(so && *so && sv) sv(*so, 0, 1 /* _IOLBF */, 0); }
+    return 0;
+}
+/* AVD event thread (as vcavsrv's VCAMSC_AEV): blocks in AVD_PollEvent, only stores the event words */
+static unsigned long g_jb_thr;
+static void* jb_ev_thread(void* arg){
+    (void)arg; uint32_t ev[4];
+    while(!J.ev_quit){
+        memset(ev, 0, sizeof ev);
+        int r = AV.PollEvent(J.ch, J.evid, 0, 0, 0, ev);
+        if((unsigned)r == 0xa0010004u || J.ev_quit) break;
+        if((unsigned)r != AVD_OK){ sleep_ms(50); continue; }
+        J.ev_w[0] = ev[0]; J.ev_w[1] = ev[1]; J.ev_w[2] = ev[2]; J.ev_cnt++;
+    }
+    return 0;
+}
+static void jb_status(void){
+    if(!O.status || !*O.status) return;
+    sbuf s; s.n = 0;
+    const char* st = J.done_ok ? "done" : J.finish_sent ? "draining" : J.started ? "playing" : "prebuffer";
+    sb_s(&s, "state="); sb_s(&s, st); if(J.paused) sb_s(&s, "-paused");
+    long long pms = J.play_ms_acc + ((J.play_t0 && !J.paused) ? now_ms() - J.play_t0 : 0);
+    long long avail = (long long)((J.consumed - J.gen_base) * 1000ULL / (unsigned long long)(J.rate * 4));
+    if(pms > avail) pms = avail;                         /* starved input: the clock cannot run ahead of the data */
+    if(pms < 0) pms = 0;
+    sb_s(&s, " pos="); sb_t45(&s, pms * 45);
+    sb_s(&s, " elapsed="); sb_t45(&s, pms * 45);
+    sb_s(&s, " bytes="); sb_i(&s, (long long)J.written);
+    sb_s(&s, " lead="); sb_t45(&s, (long long)((J.written - J.consumed) * 45000ULL / (unsigned long long)(J.rate * 4)));
+    sb_s(&s, " inflight="); sb_i(&s, J.inflight);
+    sb_s(&s, " codec=pcm route=jukebox audio=pcm/"); sb_i(&s, J.rate);
+    sb_s(&s, " rc="); if(J.done_ok || J.rc) sb_i(&s, J.rc); else sb_c(&s, '-');
+    if(J.reason){ sb_s(&s, " reason="); sb_s(&s, J.reason); }
+    if(J.seek_res){ sb_s(&s, " seek="); sb_i(&s, J.seek_gen); sb_c(&s, ':'); sb_s(&s, J.seek_res); }
+    sb_c(&s, '\n');
+    char tmp[512]; size_t n = strlen(O.status);
+    if(n + 5 > sizeof tmp) return;
+    memcpy(tmp, O.status, n); memcpy(tmp + n, ".tmp", 5);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if(fd < 0) return;
+    write_all(fd, s.b, (size_t)s.n); close(fd);
+    rename(tmp, O.status);
+}
+/* ---- rtsc / TDAV transport ---- */
+static int jb_rtsc_open(void){
+    uint32_t a[16];
+    if(AV.EvCreate(&J.q, 0xff, 0x40, 0) != 0 || AV.EvFd(J.q, &J.qfd) != 0){ LOG1(LV_ERR, "jukebox: EV queue"); J.q = -1; return -1; }
+    char p[48];
+    for(int i = 0; i < 32 && J.buf < 0; i++){ jb_path(p, "/dev/dtvrec/rtsc/buf", i); J.buf = open(p, O_RDWR | O_CLOEXEC); }
+    if(J.buf < 0){ LOG1(LV_ERR, "jukebox: no free rtsc buf"); return -1; }
+    memset(a, 0, sizeof a); a[2] = 5;                                         /* {0,0,5,0,0}: ES, 0x800 units */
+    if(jb_ioc(J.buf, RTSC_BUF_ALLOC, a, "buf alloc")) return -1;
+    uint32_t info[80]; memset(info, 0, sizeof info);
+    memset(a, 0, sizeof a); a[0] = 3; a[1] = (uint32_t)(uintptr_t)info;
+    if(jb_ioc(J.buf, RTSC_BUF_INFO, a, "buf info 3")) return -1;
+    J.ring = info[0];
+    uint32_t id = 0; memset(a, 0, sizeof a); a[0] = 2; a[1] = (uint32_t)(uintptr_t)&id;
+    if(jb_ioc(J.buf, RTSC_BUF_INFO, a, "buf info 2")) return -1;
+    J.bufid = id;
+    J.stout = open("/dev/dtvrec/rtsc/stout00", O_RDWR | O_CLOEXEC);
+    if(J.stout < 0){ LOG1(LV_ERR, "jukebox: open stout00"); return -1; }
+    id = 0; memset(a, 0, sizeof a); a[0] = 2; a[1] = (uint32_t)(uintptr_t)&id;
+    if(jb_ioc(J.stout, RTSC_STOUT_OPEN, a, "stout open")) return -1;
+    J.stoutid = id;
+    for(int i = 0; i < 42 && J.ch_fd < 0; i++){ jb_path(p, "/dev/dtvrec/rtsc/ch", i); J.ch_fd = open(p, O_RDWR | O_CLOEXEC); }
+    if(J.ch_fd < 0){ LOG1(LV_ERR, "jukebox: no free rtsc ch"); return -1; }
+    id = 0; memset(a, 0, sizeof a); a[0] = 1; a[1] = (uint32_t)(uintptr_t)&id;
+    if(jb_ioc(J.ch_fd, RTSC_CH_OPEN, a, "ch open")) return -1;
+    J.chid = id;
+    if(ioctl(J.ch_fd, RTSC_CH_START, 0) != 0){ lo("jukebox: ch start errno "); lo_i(errno); lend(LV_WARN); return -1; }
+    memset(a, 0, sizeof a);
+    if(jb_ioc(J.ch_fd, RTSC_CH_PATH0, a, "ch path0")) return -1;
+    memset(a, 0, sizeof a); a[0] = J.bufid; a[1] = J.stoutid; a[2] = 0; a[3] = (uint32_t)env_int("UB820_JB_PATHMODE", 5); a[4] = 0;
+    if(jb_ioc(J.ch_fd, RTSC_CH_PATH, a, "ch path")) return -1;
+    memset(a, 0, sizeof a); a[0] = 1; a[1] = 0; a[2] = 1;
+    if(jb_ioc(J.stout, RTSC_STOUT_MODE, a, "stout mode")) return -1;
+    lo("jukebox: rtsc buf id "); lo_x(J.bufid); lo(" ring "); lo_i(J.ring); lo(" stout id "); lo_x(J.stoutid); lo(" ch id "); lo_x(J.chid);
+    lo(" EV q "); lo_i(J.q); lend(LV_INFO);
+    if(J.ring < 64 * 1024 || J.ring > 256u * 1024 * 1024){ LOG1(LV_ERR, "jukebox: implausible ring size"); return -1; }
+    return 0;
+}
+static int jb_tdav_open(void){
+    uint32_t a[3];
+    J.tdav = open("/dev/dtv/tdavav0", O_RDWR | O_CLOEXEC);
+    if(J.tdav < 0){ lo("jukebox: open tdavav0: "); lo(strerror(errno)); lend(LV_ERR); return -1; }
+    a[0] = 0xffffffffu; a[1] = a[2] = 0;
+    if(jb_ioc(J.tdav, TDAV_GETPROP, a, "tdav get")) return -1;
+    J.tdav_orig[0] = a[0]; J.tdav_orig[1] = a[1]; J.tdav_orig[2] = a[2];
+    lo("jukebox: tdavav0 property was "); lo_x(a[1]); lo(" -> "); lo_x(a[2]); lend(LV_INFO);
+    a[0] = 0xffffffffu; a[1] = 0x301; a[2] = 0x501;                               /* stout00 (DMA 0) -> AV out 0 */
+    if(jb_ioc(J.tdav, TDAV_SETPROP, a, "tdav set")) return -1;
+    J.tdav_set = 1;
+    return 0;
+}
+static void jb_tdav_ps(int v){ uint32_t a[3] = { 0xffffffffu, (uint32_t)v, (uint32_t)v }; if(J.tdav >= 0) jb_ioc(J.tdav, TDAV_CONTROLPS, a, "tdav controlps"); }
+static void jb_flush_transport(void){
+    if(J.stout >= 0 && ioctl(J.stout, RTSC_STOUT_TERM, 0) != 0){ lo("jukebox: term port write errno "); lo_i(errno); lend(LV_WARN); }
+    /* drain completions of what was in flight (they come back as cancelled), then clear the whole ring */
+    long long t = now_ms();
+    while(J.inflight > 0 && now_ms() - t < 500){
+        fd_set rf; FD_ZERO(&rf); FD_SET(J.qfd, &rf); struct timeval tv = { 0, 50000 };
+        if(select(J.qfd + 1, &rf, 0, 0, &tv) > 0){ uint8_t m[4096]; if(AV.EvMsg(J.q, m) == 0) J.inflight--; }
+    }
+    uint32_t a[7] = { 0, 0, 0, 0, 0, 0, 4 };
+    if(J.buf >= 0) jb_ioc(J.buf, RTSC_BUF_CLEAR, a, "clear all");
+    J.inflight = 0; J.qh = J.qt = 0;
+    J.written = J.submitted = J.consumed = (J.written + JB_UNIT - 1) / JB_UNIT * JB_UNIT;
+}
+static void jb_rtsc_close(void){
+    if(J.stout >= 0){ ioctl(J.stout, RTSC_STOUT_TERM, 0); }
+    if(J.buf >= 0){ uint32_t a[7] = { 0, 0, 0, 0, 0, 0, 4 }; ioctl(J.buf, RTSC_BUF_CLEAR, a); }
+    if(J.ch_fd >= 0){ close(J.ch_fd); J.ch_fd = -1; }
+    if(J.stout >= 0){ close(J.stout); J.stout = -1; }
+    if(J.buf >= 0){ close(J.buf); J.buf = -1; }
+    if(J.q >= 0){ AV.EvDestroy(J.q); J.q = -1; }
+    if(J.tdav >= 0){
+        if(J.tdav_set){ uint32_t a[3] = { 0xffffffffu, J.tdav_orig[1], J.tdav_orig[2] };
+                        if(a[1] && a[2]) jb_ioc(J.tdav, TDAV_SETPROP, a, "tdav restore"); }
+        close(J.tdav); J.tdav = -1;
+    }
+}
+/* ---- AVD jukebox ---- */
+static int jb_start_dec(void){
+    uint32_t en[2] = { 1, (uint32_t)env_int("UB820_JB_ENDIAN", 1) };      /* {1,1} = WAV (little endian); {1,0} = libmpc "lpcm" */
+    int r = AV.SetEndianType(J.h, en);
+    if((unsigned)r != AVD_OK){ lo("jukebox: AVD_SetEndianType "); lo_x((unsigned)r); lend(LV_WARN); }
+    uint32_t cfg[16]; memset(cfg, 0, sizeof cfg);
+    cfg[1] = (uint32_t)env_int("UB820_JB_ATYPE", 0x14);                           /* 0x14 = LPCM (libmpc WAV/LPCM) */
+    cfg[2] = (uint32_t)J.fsenum;
+    cfg[3] = (uint32_t)J.ch;
+    cfg[4] = (uint32_t)J.fsenum;                                                   /* LPCM extras: fs, channels, quantisation */
+    cfg[5] = (uint32_t)env_int("UB820_JB_CHCODE", 2);                              /* 2 = stereo (0 = mono) */
+    cfg[6] = (uint32_t)env_int("UB820_JB_QCODE", 1);                               /* 1 = 16 bit */
+    r = AV.StartJukebox(J.h, cfg, 0, 100);
+    lo("jukebox: AVD_StartJukebox(a_type "); lo_x(cfg[1]); lo(", fs "); lo_i(J.fsenum); lo(") = "); lo_x((unsigned)r); lend((unsigned)r == AVD_OK ? LV_INFO : LV_ERR);
+    if((unsigned)r != AVD_OK) return -1;
+    J.started = 1;
+    return 0;
+}
+static void jb_stop_dec(void){
+    if(!J.started) return;
+    int r = AV.StopJukebox(J.h);
+    if((unsigned)r != AVD_OK){ lo("jukebox: AVD_StopJukebox "); lo_x((unsigned)r); lend(LV_WARN); }
+    J.started = 0;
+}
+static void jb_teardown(void){
+    jb_tdav_ps(2);
+    if(J.stout >= 0) ioctl(J.stout, RTSC_STOUT_TERM, 0);
+    jb_stop_dec();
+    if(J.ev_on){ J.ev_quit = 1; AV.ResourceFree(J.ch); AV.PthJoin(g_jb_thr, 0); J.ev_on = 0; }
+    jb_rtsc_close();
+    if(J.opened){ int r = AV.Close(J.h); if((unsigned)r != AVD_OK){ lo("jukebox: AVD_Close "); lo_x((unsigned)r); lend(LV_WARN); } J.opened = 0; }
+    LOG1(LV_INFO, "jukebox: decoder released");
+}
+/* ABB read pointer = AVD_GetRWPointer word 2 (word 3 = write pointer; both start at the ABB base 0x60000000 after
+ * StartJukebox) [M 2026-11-30: word 2 advanced 192 kB/s, word 3 = bytes delivered]. Used once per generation to
+ * anchor the play clock (the first pass through the ABB, before any wrap), then the wall clock runs on. */
+static void jb_poll_rp(void){
+    uint32_t rw[4] = { 0, 0, 0, 0 };
+    if(!J.started || (unsigned)AV.GetRWPointer(J.h, rw) != AVD_OK) return;
+    uint32_t rp = rw[J.rp_idx & 3];
+    if(!J.rp_ok){ J.rp_base = rp; J.rp_ok = 1; }
+    J.rp_last = rp;
+    if(rp != J.rp_base) J.rp_moved = 1;
+    uint32_t d = rp - J.rp_base, bps = (uint32_t)J.rate * 4;
+    if(!J.calibrated && !J.paused && J.rp_moved && d >= bps * 3 / 10 && d <= bps * 5){
+        long long now = now_ms(), ms = (long long)d * 1000 / bps;
+        lo("jukebox: clock anchored to the ABB read pointer: "); lo_i(ms); lo(" ms played (wall clock said ");
+        lo_i(J.play_t0 && J.play_t0 <= now ? now - J.play_t0 : 0); lo(")"); lend(LV_INFO);
+        J.play_ms_acc = 0; J.play_t0 = now - ms; J.calibrated = 1;
+    }
+}
+/* write staged input into the ring and issue transfers */
+static void jb_pump(void){
+    long long lead_cap = (long long)J.rate * 4 * J.lead_ms / 1000;
+    /* pacing: queued but unplayed = written - (gen_base + played) */
+    long long pms = J.play_ms_acc + ((J.play_t0 && !J.paused) ? now_ms() - J.play_t0 : 0);
+    long long played = pms * J.rate * 4 / 1000;
+    while(J.slen >= JB_UNIT || (J.in_eof && J.slen > 0)){
+        if(J.in_eof && J.slen % JB_UNIT){ int pad = JB_UNIT - J.slen % JB_UNIT; memset(J.stage + J.slen, 0, (size_t)pad); J.slen += pad; }
+        long long unplayed = (long long)(J.written - J.gen_base) - (J.play_t0 || J.play_ms_acc ? played : 0);
+        if(unplayed >= lead_cap) break;
+        int n = J.slen / JB_UNIT * JB_UNIT; if(n > 64 * 1024) n = 64 * 1024;
+        if(J.written - J.consumed + (unsigned)n > J.ring) break;
+        uint32_t a[12]; memset(a, 0, sizeof a);
+        unsigned long long pk = J.written / JB_UNIT;
+        a[1] = (uint32_t)(uintptr_t)J.stage; a[5] = 2; a[7] = 1; a[8] = (uint32_t)pk; a[9] = (uint32_t)(pk >> 32); a[10] = (uint32_t)n; a[11] = 1;
+        if(jb_ioc(J.buf, RTSC_BUF_WRITE, a, "buf write")){ J.reason = "buf-write"; J.rc = 22; return; }
+        J.written += (unsigned)n;
+        memmove(J.stage, J.stage + n, (size_t)(J.slen - n)); J.slen -= n;
+    }
+    while(J.inflight < 3 && J.written > J.submitted){
+        uint32_t len = (uint32_t)(J.written - J.submitted); if(len > 128 * 1024) len = 128 * 1024;
+        unsigned long long pk = J.submitted / JB_UNIT;
+        uint32_t a[9] = { 2, J.bufid, 1, (uint32_t)pk, (uint32_t)(pk >> 32), len, (uint32_t)J.q, 2, len };
+        if(jb_ioc(J.stout, RTSC_STOUT_FEED, a, "feed")){ J.reason = "feed"; J.rc = 22; return; }
+        J.submitted += len; J.qlen[J.qt] = len; J.qt = (J.qt + 1) & 7; J.inflight++; J.xfers++;
+    }
+}
+static void jb_completion(void){
+    uint8_t m[4096]; memset(m, 0, 64);
+    if(AV.EvMsg(J.q, m) != 0) return;
+    uint32_t* w = (uint32_t*)(m + 0x10);
+    uint32_t want = J.inflight > 0 ? J.qlen[J.qh] : 0;
+    if(J.inflight > 0){ J.qh = (J.qh + 1) & 7; J.inflight--; }
+    uint32_t len = (w[0] == 0 || w[0] == 10) && w[3] && w[3] <= want ? w[3] : want;
+    if(w[0] != 0 && w[0] != 10){ lo("jukebox: PORT_WRITE status "); lo_x(w[0]); lo(" len "); lo_i(w[3]); lend(LV_WARN); }
+    uint32_t a[7] = { 2, 0, 1, w[5], 0, w[3] ? w[3] : want, 3 };
+    jb_ioc(J.buf, RTSC_BUF_CLEAR, a, "clear");
+    J.consumed += len;
+    J.last_progress = now_ms();
+    if(!J.t_first){ J.t_first = now_ms(); lo("jukebox: first transfer done after "); lo_i(J.t_first - J.t_gen); lo(" ms, msg");
+        for(int i = 0; i < 8; i++){ lo(" "); lo_x(((uint32_t*)m)[i]); } lo(" |"); for(int i = 0; i < 8; i++){ lo(" "); lo_x(w[i]); } lend(LV_INFO); }
+}
+static void jb_ctl_command(char* c){
+    while(*c == ' ' || *c == '\t') c++;
+    char* e = c + strlen(c); while(e > c && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) *--e = 0;
+    if(!*c) return;
+    lo("control: "); lo(c); lend(LV_INFO);
+    if(!strcmp(c, "stop") || !strcmp(c, "quit")){ J.reason = "stop-command"; g_sig = -1; }
+    else if(!strcmp(c, "pause") || !strcmp(c, "resume") || !strcmp(c, "play")){
+        int on = !strcmp(c, "pause");
+        if(on == J.paused || !J.started) return;
+        int r = AV.ControlJukebox(J.h, on, 100);
+        lo("jukebox: AVD_ControlJukebox("); lo_i(on); lo(") = "); lo_x((unsigned)r); lend((unsigned)r == AVD_OK ? LV_INFO : LV_WARN);
+        if((unsigned)r != AVD_OK) return;
+        if(on){ if(J.play_t0){ J.play_ms_acc += now_ms() - J.play_t0; J.play_t0 = 0; } }
+        else if(J.t_first) J.play_t0 = now_ms();
+        J.paused = on;
+    }
+    else if(!strncmp(c, "reopen ", 7)){
+        char* a = c + 7; while(*a == ' ') a++;
+        char* e1 = a; while(*e1 && *e1 != ' ') e1++;
+        char path[200]; size_t n = (size_t)(e1 - a);
+        if(!n || n >= sizeof path){ LOG1(LV_WARN, "usage: reopen <path> <gen>"); return; }
+        memcpy(path, a, n); path[n] = 0;
+        int g = (int)strtol(e1, 0, 0);
+        long long t0 = now_ms();
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        J.seek_gen = g;
+        if(fd < 0){ lo("reopen refused: open "); lo(path); lend(LV_WARN); J.seek_res = "refused"; jb_status(); return; }
+        if(J.in_fd > 0) close(J.in_fd);
+        J.in_fd = fd; J.in_eof = 0; J.slen = 0; J.finish_sent = 0;
+        /* drop what is queued: transport flush + decoder restart (the ABB holds ~lead of the old audio) */
+        jb_tdav_ps(2);
+        jb_flush_transport();
+        if(env_int("UB820_JB_REOPEN_RESTART", 1)){ jb_stop_dec(); if(jb_start_dec() < 0){ J.seek_res = "failed"; J.reason = "reopen-start"; J.rc = 21; g_sig = -1; jb_status(); return; } }
+        else if(J.paused){ AV.ControlJukebox(J.h, 0, 100); }
+        jb_tdav_ps(1);
+        J.paused = 0; J.gen_base = J.written; J.play_ms_acc = 0; J.play_t0 = 0; J.t_first = 0; J.rp_ok = 0; J.rp_moved = 0; J.calibrated = 0;
+        J.gen = g; J.seek_res = "ok"; J.last_progress = J.t_gen = now_ms();
+        lo("reopen "); lo_i(g); lo(": "); lo(path); lo(" after "); lo_i(now_ms() - t0); lo(" ms"); lend(LV_INFO);
+        jb_status();
+    }
+    else if(!strcmp(c, "status")) jb_status();
+    else { lo("unknown control command '"); lo(c); lo("'"); lend(LV_WARN); }
+}
+static void jb_ctl_poll(void){
+    if(g_ctl_fd < 0) return;
+    char buf[256];
+    for(;;){
+        ssize_t r = read(g_ctl_fd, buf, sizeof buf);
+        if(r <= 0) return;
+        for(ssize_t i = 0; i < r; i++){
+            if(buf[i] == '\n'){ g_ctl_line[g_ctl_len] = 0; if(!g_ctl_overflow) jb_ctl_command(g_ctl_line); g_ctl_len = 0; g_ctl_overflow = 0; }
+            else if(g_ctl_len < (int)sizeof g_ctl_line - 1) g_ctl_line[g_ctl_len++] = buf[i];
+            else g_ctl_overflow = 1;
+        }
+    }
+}
+static int jb_main(int argc, char** argv){
+    const char* input = 0;
+    O.ctl = "/tmp/ub820play.ctl"; O.status = "/tmp/ub820play.status";
+    memset(&J, 0, sizeof J); J.rate = 48000; J.buf = J.ch_fd = J.stout = J.tdav = J.q = J.qfd = J.in_fd = -1;
+    for(int i = 1; i < argc; i++){
+        if(!strcmp(argv[i], "--ctl") && i + 1 < argc) O.ctl = argv[++i];
+        else if(!strcmp(argv[i], "--status") && i + 1 < argc) O.status = argv[++i];
+        else if(!strcmp(argv[i], "--rate") && i + 1 < argc) J.rate = atoi(argv[++i]);
+        else if(!strcmp(argv[i], "-v")) g_loglevel = LV_DBG;
+        else if(argv[i][0] == '-' && argv[i][1]){ lo("jukebox: unknown option "); lo(argv[i]); lend(LV_ERR); return RC_USAGE; }
+        else input = argv[i];
+    }
+    if(!input){ LOG1(LV_ERR, "usage: ub820play --jukebox [--ctl P] [--status P] [--rate 48000|44100] <pcm s16le stereo | ->"); return RC_USAGE; }
+    J.fsenum = J.rate == 44100 ? 9 : 8; if(J.rate != 44100) J.rate = 48000;
+    J.lead_ms = env_int("UB820_JB_LEAD_MS", 1500); if(J.lead_ms < 300) J.lead_ms = 300;
+    J.rp_idx = env_int("UB820_JB_RPIDX", 2);
+    /* input first, before the signal setup: a FIFO open blocks until its writer is there (a plain TERM may end us
+     * meanwhile, nothing is held yet); then non-blocking reads */
+    J.in_fd = !strcmp(input, "-") ? 0 : open(input, O_RDONLY | O_CLOEXEC);
+    if(J.in_fd < 0){ lo("open "); lo(input); lo(": "); lo(strerror(errno)); lend(LV_ERR); return 24; }
+    fcntl(J.in_fd, F_SETFL, fcntl(J.in_fd, F_GETFL) | O_NONBLOCK);
+    signals_setup();
+    J.stage = malloc(256 * 1024 + JB_UNIT); if(!J.stage) return 24;
+    if(jb_load() < 0) return RC_LIB;
+    J.t_start = J.t_gen = now_ms();
+    int r = AV.Init();
+    if((unsigned)r != AVD_OK){ lo("jukebox: AVD_Init "); lo_x((unsigned)r); lend(LV_WARN); }
+    J.ch = 0;
+    r = AV.Open(&J.h, J.ch, 0x20);
+    lo("jukebox: AVD_Open(ch0, JUKEBOX) = "); lo_x((unsigned)r); lo(" handle "); lo_x((unsigned)J.h); lend((unsigned)r == AVD_OK ? LV_INFO : LV_ERR);
+    if((unsigned)r != AVD_OK){ jb_status(); return 20; }
+    J.opened = 1;
+    int rc = 0, step = env_int("UB820_JB_STEP", 9);
+    if(step <= 1){ LOG1(LV_INFO, "jukebox: step 1 (open/close) done"); goto out; }
+    if(env_int("UB820_JB_EVENTS", 0)){
+        int id = -1; r = AV.ResourceAlloc_p(J.ch, &id);
+        if((unsigned)r == AVD_OK){ J.evid = id; if(AV.PthCreate(&g_jb_thr, 0, jb_ev_thread, 0) == 0) J.ev_on = 1; else AV.ResourceFree(J.ch); }
+        else { lo("jukebox: AVD_Resource_Alloc "); lo_x((unsigned)r); lend(LV_WARN); }
+    }
+    { int fs = -1; AV.GetInitFS(J.h, &fs);
+      if(fs != J.fsenum){ r = AV.InitFS(J.h, J.fsenum); lo("jukebox: AVD_InitFS "); lo_i(fs); lo(" -> "); lo_i(J.fsenum); lo(" = "); lo_x((unsigned)r); lend(LV_INFO); } }
+    { uint32_t sz = 0; if((unsigned)AV.GetABBSize(J.h, &sz) == AVD_OK) J.abb_size = sz; }
+    if(jb_rtsc_open() < 0 || jb_tdav_open() < 0){ J.reason = "transport-setup"; rc = 22; goto out; }
+    if(jb_start_dec() < 0){ J.reason = "jukebox-start"; rc = 21; goto out; }
+    { uint32_t sz = 0; if((unsigned)AV.GetABBSize(J.h, &sz) == AVD_OK) J.abb_size = sz; lo("jukebox: ABB size "); lo_i(J.abb_size); lend(LV_INFO); }
+    jb_tdav_ps(2); jb_tdav_ps(1);
+    if(step <= 2){ sleep_ms(1000); LOG1(LV_INFO, "jukebox: step 2 (start/stop, no feed) done"); goto out; }
+    /* MOC: UB820_JB_ROUTE = divx (default: the routing of the film / black-video path, play mode 7 + DIVX
+     * widget + BindDecoder(0, DIVX), restored at the end like a film), audio (fmpsrv's MP3 player: only
+     * BindDecoder(0, 0x17)) or none. divx and audio also report the PCM stream attributes (type 0x1d) as fmpsrv. */
+    {   const char* rt = getenv("UB820_JB_ROUTE"); if(!rt || !*rt) rt = "divx";
+        int route = !strcmp(rt, "none") ? 0 : !strcmp(rt, "audio") ? 1 : 2;
+        if(route && moc_load() == 0){
+            if(route == 2){ J.moc_routed = 1; if(moc_route(AVDEV_SW_DIVX, MOC_PLAYMODE_DIVX) < 0) LOG1(LV_WARN, "jukebox: MOC DIVX route failed (going on)"); }
+            void* ctx = 0; RPC_start_(0, 0, &ctx);
+            if(route == 1){ r = MOC_BindDecoder(MOC_DEC0, env_int("UB820_JB_AVDEV", 0x17), "jb", "ub820play", __LINE__); moclog("BindDecoder(0, 0x17)", r); }
+            if(MOC_ReportStreamAttributes){
+                uint16_t at[9][2] = { {0x27,0}, {0x2b,0}, {0x2c,(uint16_t)(J.rate == 44100 ? 1 : 2)}, {0x0b,1}, {0x23,2}, {4,2}, {5,0}, {0x53,1}, {0x2d,(uint16_t)(J.rate == 44100 ? 1 : 2)} };
+                r = MOC_ReportStreamAttributes(MOC_DEC0, 0x1d, &at[0][0], 9, "jb", "ub820play", __LINE__); moclog("ReportStreamAttributes(0, 0x1d, PCM)", r); }
+            RPC_end_(ctx);
+            lo("jukebox: MOC route "); lo(rt); lend(LV_INFO);
+        }
+    }
+    ctl_open();
+    J.last_progress = now_ms();
+    J.seek_gen = 1;
+    jb_status();
+    {   long long last_rp = 0; int ev_seen = 0; unsigned long long last_cons = 0; long long stall_ms = env_int("UB820_JB_STALL_MS", 6000);
+        int drained_check = 0;
+        for(;;){
+            long long now = now_ms();
+            if(g_sig) break;
+            if(J.rc){ rc = J.rc; break; }
+            /* input */
+            if(!J.in_eof && J.in_fd >= 0 && J.slen < 256 * 1024){
+                ssize_t n = read(J.in_fd, J.stage + J.slen, (size_t)(256 * 1024 - J.slen));
+                if(n > 0) J.slen += (int)n;
+                else if(n == 0){ J.in_eof = 1; lo("jukebox: input end at "); lo_i((long long)(J.written - J.gen_base) + J.slen); lo(" bytes"); lend(LV_INFO); }
+                else if(errno != EAGAIN && errno != EINTR){ J.in_eof = 1; }
+            }
+            jb_pump();
+            /* clock: starts with the first completed transfer of the generation (the decoder has audio) */
+            if(J.t_first && !J.play_t0 && !J.paused && !J.play_ms_acc) J.play_t0 = J.t_first + env_int("UB820_JB_LATENCY_MS", 150);
+            if(J.play_t0 > now) {}  /* in the latency window */
+            /* end of stream: everything delivered -> SendFinish once, then wait for the played clock to pass it */
+            if(J.in_eof && J.slen == 0 && J.inflight == 0 && J.written == J.consumed && !J.finish_sent && J.written > J.gen_base){
+                r = AV.SendFinish(J.h, 0); J.finish_sent = 1; lo("jukebox: all input delivered ("); lo_i((long long)(J.written - J.gen_base)); lo(" bytes), AVD_SendFinish = "); lo_x((unsigned)r); lend(LV_INFO);
+            }
+            if(J.finish_sent && !J.paused){
+                long long pms = J.play_ms_acc + (J.play_t0 ? now - J.play_t0 : 0);
+                long long tot = (long long)((J.written - J.gen_base) * 1000ULL / (unsigned long long)(J.rate * 4));
+                if(pms >= tot + 300){ LOG1(LV_INFO, "jukebox: end of stream"); J.reason = "end"; break; }
+            }
+            if(J.in_eof && J.written == J.gen_base && J.slen == 0){ LOG1(LV_INFO, "jukebox: empty input"); J.reason = "empty"; break; }
+            /* no-drain detection: data queued but nothing completes / the ABB read pointer stands still */
+            if(J.written > J.consumed && !J.paused && now - J.last_progress > stall_ms){
+                lo("jukebox: no transfer completed for "); lo_i(now - J.last_progress); lo(" ms (inflight "); lo_i(J.inflight); lo(")"); lend(LV_ERR);
+                J.reason = "no-drain"; rc = 23; break;
+            }
+            if(now - last_rp >= 100){ last_rp = now; jb_poll_rp(); }
+            if(!drained_check && J.t_first && now - J.t_first > 4000){
+                drained_check = 1;
+                lo("jukebox: 4 s after the first transfer: delivered "); lo_i((long long)(J.consumed - J.gen_base)); lo(" bytes, ABB read pointer +");
+                lo_i((long long)(J.rp_last - J.rp_base)); lo(" (real time ~"); lo_i(4LL * J.rate * 4); lo(")"); lend(LV_INFO);
+                if(J.rp_ok && !J.rp_moved && !J.paused && env_int("UB820_JB_NODRAIN_FAIL", 1)){
+                    LOG1(LV_ERR, "jukebox: the decoder does not read the audio buffer (no drain)"); J.reason = "no-drain"; rc = 23; break; }
+            }
+            if(J.ev_cnt != ev_seen){ ev_seen = J.ev_cnt; lo("jukebox: AVD event #"); lo_i(ev_seen); lo(" "); lo_x(J.ev_w[0]); lo(" "); lo_x(J.ev_w[1]); lo(" "); lo_x(J.ev_w[2]); lend(LV_INFO); }
+            if(now - J.last_log >= (g_loglevel <= LV_DBG ? 1000 : 5000)){
+                J.last_log = now; uint32_t rw[4] = { 0, 0, 0, 0 }; if(J.started) AV.GetRWPointer(J.h, rw);
+                long long pms = J.play_ms_acc + ((J.play_t0 && !J.paused && J.play_t0 <= now) ? now - J.play_t0 : 0);
+                lo("jukebox: gen "); lo_i(J.gen); lo(J.paused ? " paused" : ""); lo(" clock "); lo_t(pms * 45); lo(" s, written "); lo_i((long long)(J.written - J.gen_base));
+                lo(", delivered "); lo_i((long long)(J.consumed - J.gen_base)); lo(" (+"); lo_i((long long)(J.consumed - last_cons)); lo("), inflight "); lo_i(J.inflight);
+                lo(", transfers "); lo_i(J.xfers); lo(", ABB fill "); lo_i((long long)(uint32_t)(rw[3] - rw[2])); lo(" (rw "); lo_x(rw[2]); lo(" "); lo_x(rw[3]); lo(")"); lend(LV_INFO);
+                last_cons = J.consumed;
+            }
+            if(now - J.last_status >= 500){ J.last_status = now; jb_status(); }
+            /* wait: input, completions, ctl */
+            fd_set rf; FD_ZERO(&rf); int mx = -1;
+            if(J.qfd >= 0){ FD_SET(J.qfd, &rf); mx = J.qfd; }
+            if(g_ctl_fd >= 0){ FD_SET(g_ctl_fd, &rf); if(g_ctl_fd > mx) mx = g_ctl_fd; }
+            int want_in = !J.in_eof && J.in_fd >= 0 && J.slen < 256 * 1024;
+            if(want_in){ FD_SET(J.in_fd, &rf); if(J.in_fd > mx) mx = J.in_fd; }
+            struct timespec tv = { 0, 50 * 1000000 };
+            int n = pselect(mx + 1, &rf, 0, 0, &tv, &g_waitmask);
+            if(n > 0){
+                if(J.qfd >= 0 && FD_ISSET(J.qfd, &rf)) jb_completion();
+                if(g_ctl_fd >= 0 && FD_ISSET(g_ctl_fd, &rf)) jb_ctl_poll();
+            }
+        }
+    }
+    if(g_sig > 0){ lo("jukebox: signal "); lo_i(g_sig); lend(LV_INFO); if(!J.reason) J.reason = "signal"; rc = RC_SIGNAL + g_sig; }
+out:
+    jb_teardown();
+    if(J.moc_routed) moc_restore();
+    ctl_close();
+    if(J.in_fd > 0) close(J.in_fd);
+    J.rc = rc; J.done_ok = 1; jb_status();
+    lo("jukebox: exit "); lo_i(rc); lo(" ("); lo(J.reason ? J.reason : "-"); lo(")"); lend(LV_INFO);
+    return rc;
+}
+/* ---- JUKEBOX mode END ---- */
 int main(int argc, char** argv){
+    if(argc > 1 && !strcmp(argv[1], "--jukebox")) return jb_main(argc - 1, argv + 1);   /* audio-only (findings/jukebox.md) */
     if(parse_args(argc, argv) < 0) return RC_USAGE;
     signals_setup();
     memset(&P, 0, sizeof P); P.v = P.s = P.au = -1;
@@ -1499,7 +2063,13 @@ int main(int argc, char** argv){
         if(ctl < 0 && VcAvCreate){
             LOG1(LV_INFO, "spawning vcavsrv");
             sigset_t cur; sigprocmask(SIG_SETMASK, &g_origmask, &cur);   /* the server must not inherit our blocked mask */
+            /* 2026-11-30: nor our stdin. vcavsrv inherited the input pipe and can outlive us, so the read-ahead buffer
+             * (ub820buf) writing into that pipe never saw the reader go: ub820run waited on it and the home screen
+             * stayed black after a HOME stop. The server gets /dev/null as stdin; ours is put back after the spawn. */
+            int sv0 = -1, nul0 = IN.is_stdin ? open("/dev/null", O_RDONLY | O_CLOEXEC) : -1;
+            if(nul0 >= 0){ sv0 = fcntl(0, F_DUPFD_CLOEXEC, 3); if(sv0 >= 0) dup2(nul0, 0); close(nul0); }
             VcAvCreate();
+            if(sv0 >= 0){ dup2(sv0, 0); close(sv0); }
             sigprocmask(SIG_SETMASK, &cur, 0);
             hb(STG_CONNECT); ctl = VcAvConnect(10); }
         hb(STG_CONNECT);
@@ -1510,12 +2080,14 @@ int main(int argc, char** argv){
     /* order matters: video, stream, THEN audio (vcav_av_open pairs the audio OPEN with the video handle) */
     if((P.v = open_video()) < 0 || (P.s = open_stream()) < 0 || (P.au = open_audio()) < 0){ P.rc = RC_OPEN; goto teardown; }
     hb(STG_OPEN);
+    long long vf_t0 = 0; int vf_ok = 0; (void)vf_t0;   /* vf-preset: set after set_properties, below */
     /* warm-up start (2026-11-29 night, findings/seek-polish.md §7): the first session start runs SILENT (audio on an
      * unused PID): HDMI switches to the film's mode at its first picture while "Loading..." is up, then an in-session
      * restart at the start position with the real track. The film is seen and heard from its start on a TV that has
      * locked, and the decoder starts warm (no frames skipped). UB820_WARMUP=0 or UB820_SYNCHOLD=0 = off. */
     {   const char* w = getenv("UB820_WARMUP"); const char* h = getenv("UB820_SYNCHOLD");
-        if(P.av && (!w || atoi(w)) && (!h || atol(h) > 0) && EFM && access("/tmp/ub820run.seekcmd", R_OK) == 0){
+        int wauto = w && !strcmp(w, "auto");                 /* vf-preset: auto = warm up only if the preset did not switch */
+        if(P.av && (!w || wauto || atoi(w)) && (!h || atol(h) > 0) && EFM && access("/tmp/ub820run.seekcmd", R_OK) == 0){
             P.warm = 1; P.warm_apid = P.apid; P.warm_acodec = P.acodec; P.apid = 0x1107; P.acodec = AC_AC3;
             P.sync_on = 1; LOG1(LV_INFO, "warm-up start: silent first start, then a restart at the start position"); } }
     if(set_properties() < 0){ P.rc = RC_PROP; goto teardown; }
@@ -1526,6 +2098,56 @@ int main(int argc, char** argv){
                      "vcavsrv crash?). REBOOT the player before the next run. Not feeding, not sending PLAY.");
         P.rc = RC_NOAVD; goto teardown; }
 
+    /* ---- vf-preset BEGIN (2026-11-30, findings/seek-polish.md §8): set the HDMI output mode BEFORE the decoder starts,
+     * the way apl_bdv does for a disc (console: "VF_Pre:15 OutFormat:7 OutRate:3" seconds before AVD_Start). After
+     * vcavsrv's open-time placeholder report (in set_properties), report the film's real MOC_VideoFormat (0x10) and
+     * VideoFormat_Pre (0x98) for (dec 0, type 0x19), then wait for 0xef to settle. vcavsrv.v24 reports the same code at
+     * the first picture, so the output should not change again. */
+    if(O.vfpre > 0 && MOC_ReportStreamAttributes && RPC_start_){
+        int ef0 = moc_hdmi_format(); vf_t0 = now_ms();
+        uint16_t a[4] = { 0x98, (uint16_t)O.vfpre, 0x10, (uint16_t)O.vfpre };
+        const char* ty = getenv("UB820_VFTYPE"); int type = ty ? (int)strtol(ty, 0, 0) : 0x19;
+        void* ctx = 0; RPC_start_(0, 0, &ctx);
+        int r = MOC_ReportStreamAttributes(0, type, a, 2, "vf_preset", "ub820play", __LINE__);
+        RPC_end_(ctx);
+        lo("vf preset: reported VideoFormat "); lo_x((unsigned)O.vfpre); lo(" (type "); lo_x((unsigned)type); lo(") rc ");
+        lo_i(r); lo(", HDMI 0xef was "); lo_x((unsigned)ef0); lend(LV_INFO);
+        /* wait for the switch (the RPC blocks while mocserver switches) and a stable value, max UB820_VFWAIT ms.
+         * 2026-12-01: switches take 4.5-5.1 s; once (2nd film right after another) none came within 8 s, PLAY went
+         * ahead on the old mode and the TV showed "no signal" for the whole clip. So: if nothing changed by
+         * UB820_VFRETRY ms (7000), report the format once more, and wait up to 14 s in all. Already 4K24P: no wait. */
+        long wmax = 14000; { const char* e = getenv("UB820_VFWAIT"); if(e) wmax = atol(e); }
+        long wre = 7000; { const char* e = getenv("UB820_VFRETRY"); if(e) wre = atol(e); }
+        int last = ef0, retried = 0; long long tchg = 0;
+        if(ef0 == 0x44) wmax = 0;
+        while(!r && now_ms() - vf_t0 < wmax){ hb(STG_OPEN);
+            int ef = moc_hdmi_format(); if(ef >= 0 && ef != last){ last = ef; tchg = now_ms(); }
+            if(tchg && now_ms() - tchg > 300) break;
+            if(!tchg && !retried && wre > 0 && now_ms() - vf_t0 >= wre){ retried = 1;
+                void* c2 = 0; RPC_start_(0, 0, &c2);
+                int r2 = MOC_ReportStreamAttributes(0, type, a, 2, "vf_preset", "ub820play", __LINE__);
+                RPC_end_(c2);
+                lo("vf preset: no HDMI switch after "); lo_i(now_ms() - vf_t0); lo(" ms: VideoFormat reported again (rc ");
+                lo_i(r2); lo(")"); lend(LV_WARN); }
+            usleep(100000); }
+        if(!r && last == ef0 && ef0 != 0x44){ lo("vf preset: HDMI never switched (0xef "); lo_x((unsigned)ef0);
+            lo("): the TV may resync during play"); lend(LV_WARN); }
+        /* 24p films go out as 4K24P (0x44) also when 1080p (AUTO resolution upscales): that is the target */
+        vf_ok = !r && last == 0x44;
+        lo("vf preset: HDMI 0xef "); lo_x((unsigned)ef0); lo(" -> "); lo_x((unsigned)last);
+        lo(last != ef0 ? " after " : " (no change) after "); lo_i(now_ms() - vf_t0); lo(" ms"); lend(LV_INFO);
+        if(last != ef0){ P.ef_last = last; P.ef_change_ms = tchg;
+            /* let the TV lock to the new mode before the film starts (loading screen still up): UB820_VFSETTLE ms after
+             * the switch (2500; the user saw ~2 s of black at a 24p switch) */
+            long st = 2500; { const char* e = getenv("UB820_VFSETTLE"); if(e) st = atol(e); }
+            while(now_ms() - tchg < st){ hb(STG_OPEN); usleep(100000); }
+            lo("vf preset: PLAY "); lo_i(now_ms() - tchg); lo(" ms after the switch"); lend(LV_INFO); }
+    }
+    /* ---- vf-preset END ---- */
+    /* warm-up "auto": the preset switched HDMI before PLAY, so the plain start is already on a locked mode: no warm-up */
+    if(P.warm && vf_ok){ const char* w = getenv("UB820_WARMUP");
+        if(w && !strcmp(w, "auto")){ P.warm = 0; P.sync_on = 0; P.apid = P.warm_apid; P.acodec = P.warm_acodec;
+            set_audio_prop(P.apid, P.acodec); LOG1(LV_INFO, "vf preset: HDMI already switched: no warm-up restart"); } }
     /* ---- prebuffer write, then PLAY (tiny inputs: the whole input, i.e. PLAY after EOF) ---- */
     hb(STG_FEED);
     if(write_block() < 0){ P.rc = RC_WRITE; goto teardown; }
@@ -1632,6 +2254,7 @@ int main(int argc, char** argv){
                 if(!P.presenting && now - P.t_play > start_ms && now - drain_t0 > 1000){
                     LOG1(LV_ERR, "end of input but the decoder never presented a picture"); P.rc = RC_HALT; P.reason = "no-picture"; break; }
             }
+            slow_check(now);                            /* slow-input hint (once per film) */
             if(now - last_status >= 1000 || P.want_status){ status_write(); last_status = now; P.want_status = 0; }
             static long long logint = -1; if(logint < 0){ const char* li = getenv("UB820_LOGINT"); logint = li ? atoll(li) : 5000; if(logint < 200) logint = 200; }
             if(now - last_log >= logint){
@@ -1666,6 +2289,14 @@ teardown:
         VcAvDelete();
     }
     hb(STG_TEARDOWN);
+    /* vf-preset: hand mocserver the neutral placeholder back (what vcavsrv reports at open: 0x16 4K / 3 1080), so the
+     * next start does not re-apply this film's 24p format while vcavsrv starts (the 66 -> 68 -> 66 "stale-mode flash"
+     * seen after every 24p play) */
+    if(O.vfpre > 0 && MOC_ReportStreamAttributes && RPC_start_){
+        uint16_t nv = (O.vfpre == 0xf || O.vfpre == 0x10) ? 0x16 : 3; uint16_t a[4] = { 0x98, nv, 0x10, nv };
+        void* ctx = 0; RPC_start_(0, 0, &ctx); hb(STG_TEARDOWN);
+        int r = MOC_ReportStreamAttributes(0, 0x19, a, 2, "vf_preset", "ub820play", __LINE__); RPC_end_(ctx); hb(STG_TEARDOWN);
+        lo("vf preset: neutral VideoFormat "); lo_x(nv); lo(" reported back (rc "); lo_i(r); lo(")"); lend(LV_INFO); }
     if(P.routed){ moc_restore(); P.routed = 0; }
     if(WD){ WD->routed = 0; WD->armed = 0; WD->done = 1; }
     ctl_close();

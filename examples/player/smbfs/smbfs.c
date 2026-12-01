@@ -1,5 +1,6 @@
 // smbfs: read-only SMB2/3 share as a FUSE mount, for the UB820 (kernel CIFS is SMB1-only).
-// Speaks the /dev/fuse protocol directly (no libfuse); SMB via libsmb2 (sync API, single thread).
+// Speaks the /dev/fuse protocol directly (no libfuse); SMB via libsmb2, single thread: sync calls, plus (2026-11-30)
+// a pipelined read-ahead ring of async SMB2 reads for files that are read sequentially (see "read-ahead ring").
 //   smbfs [-c CONF] [-n IDX] [-H HOST] SHARE MOUNTPOINT
 //   smbfs [-c CONF] [-n IDX] --list-shares        (2026-11-29: print the disk shares the account can see, one per line)
 // CONF (default /conf/ub820media.conf): shell-style lines. Server 1 = NAS_HOST= NAS_USER= NAS_PASS= (the original
@@ -20,6 +21,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <poll.h>
 #include <linux/fuse.h>
 #include <ucontext.h>
 #include <smb2/smb2.h>
@@ -100,7 +102,7 @@ static int node_stat(uint32_t id){
         int r = smb_up(); if(r) return r;
         r = smb2_stat(S, N[id].path, &N[id].st);
         if(r == 0){ N[id].have = 1; N[id].t = time(0); return 0; }
-        if(benign(r)) return r;
+        if(benign(r) && N[id].path[0]) return r;          /* the share root itself can't be missing: stale session */
         lg("stat '%s': %s; reconnecting", N[id].path, smb2_get_error(S)); smb_drop();
     }
     return -EIO;
@@ -116,8 +118,10 @@ static void fill_attr(struct fuse_attr *a, uint32_t id){
 /* ---- open files with a read-ahead window ---- */
 #define WIN_SEQ  (4u << 20)          /* sequential miss: fetch 4 MiB */
 #define WIN_RAND (256u << 10)        /* random miss (index/cues reads): 256 KiB */
+struct ring;
 typedef struct { char *path; struct smb2fh *fh; unsigned gen; uint64_t size;
-                 uint8_t *buf; uint64_t boff; uint32_t blen; uint64_t last_end; } ofile;
+                 uint8_t *buf; uint64_t boff; uint32_t blen; uint64_t last_end;
+                 uint64_t seq; struct ring *rg; } ofile;           /* seq: bytes read sequentially since the last jump */
 static int of_reopen(ofile *f){
     int r = smb_up(); if(r) return r;
     if(f->fh && f->gen == S_gen) return 0;
@@ -141,6 +145,132 @@ static int of_fill(ofile *f, uint64_t off, uint32_t want){
     }
     f->boff = off; f->blen = got;
     return got || want == 0 ? 0 : -EIO;
+}
+
+/* ---- read-ahead ring (2026-11-30) ----
+ * A file read sequentially for SMBFS_RING_ON (8 MiB) gets a ring of SMBFS_RING_MB (16) MiB in 1 MiB chunks, filled
+ * by async SMB2 reads, SMBFS_RING_INF (3) in flight, ahead of the reader. The old path read 4 MiB windows as 4
+ * one-at-a-time 1 MiB reads, so every bitrate peak or Wi-Fi stall went straight to the player; now up to 16 MiB are
+ * fetched ahead and several reads overlap. At most SMBFS_RINGS (2) rings exist (RAM: 32 MiB worst case; probes and
+ * short reads never get one). Reads outside the ring (MKV cues, seeks) use the old window path; a jump that is then
+ * read sequentially re-centres the ring there. Buffers stay allocated while a read is in flight: release drains first,
+ * a reconnect (smb2_destroy_context) completes every outstanding read with an error first. SMBFS_RING_MB=0 = off. */
+extern void smb2_timeout_pdus(struct smb2_context *smb2);       /* libsmb2 (lib/pdu.c), not in the public headers */
+#define CH (1u << 20)
+#define NSMAX 64
+enum { SL_EMPTY, SL_INFLIGHT, SL_READY, SL_ERR };
+typedef struct { uint64_t k; uint32_t len, want; uint8_t st, drop; unsigned tag; } slot;
+typedef struct ring { ofile *f; uint8_t *mem; uint32_t ns; uint64_t base; int inflight; slot s[NSMAX];
+                      uint64_t served, fills, recentres; } ring;
+typedef struct { ring *r; uint32_t i; unsigned tag; } rreq;
+static uint32_t R_NS = 16, R_INF = 3, R_MAX = 2; static uint64_t R_ON = 8u << 20; static int R_N;
+static void ring_cb(struct smb2_context *smb2, int status, void *cd, void *pd);
+static int ring_issue(ring *r, uint32_t i){                  /* (re)issue the missing part of slot i */
+    ofile *f = r->f; slot *sl = &r->s[i];
+    if(!S || !f->fh || f->gen != S_gen) return -1;
+    rreq *q = malloc(sizeof *q); if(!q) return -1; q->r = r; q->i = i; q->tag = sl->tag;
+    if(smb2_pread_async(S, f->fh, r->mem + (size_t)i * CH + sl->len, sl->want - sl->len, sl->k * CH + sl->len, ring_cb, q) < 0){
+        free(q); return -1; }
+    return 0;
+}
+static void ring_cb(struct smb2_context *smb2, int status, void *cd, void *pd){
+    rreq *q = pd; ring *r = q->r; uint32_t i = q->i; slot *sl = &r->s[i]; (void)smb2; (void)cd;
+    unsigned tag = q->tag; free(q);
+    if(tag != sl->tag || sl->st != SL_INFLIGHT) return;       /* stale (cannot happen while drained; belt and braces) */
+    if(status > 0 && !sl->drop){
+        sl->len += (uint32_t)status;
+        if(sl->len < sl->want && ring_issue(r, i) == 0) return;   /* short read: the rest */
+    }
+    r->inflight--;
+    if(sl->drop){ sl->st = SL_EMPTY; sl->drop = 0; return; }
+    sl->st = status < 0 ? SL_ERR : SL_READY;                    /* 0 = EOF: ready with what arrived */
+}
+static void ring_fill(ring *r){                               /* issue reads for the chunks of [base, base+ns) */
+    ofile *f = r->f; uint64_t kend = (f->size + CH - 1) / CH;
+    if(!S || !f->fh || f->gen != S_gen) return;
+    for(uint32_t j = 0; j < r->ns && r->inflight < (int)R_INF; j++){
+        uint64_t k = r->base + j; if(k >= kend) break;
+        slot *sl = &r->s[k % r->ns];
+        if(sl->st == SL_INFLIGHT || (sl->st != SL_EMPTY && sl->k == k)) continue;
+        sl->k = k; sl->len = 0; sl->tag++; sl->drop = 0;
+        uint64_t end = (k + 1) * CH; sl->want = end > f->size ? (uint32_t)(f->size - k * CH) : CH;
+        sl->st = SL_INFLIGHT; r->inflight++; r->fills++;
+        if(ring_issue(r, k % r->ns) < 0){ sl->st = SL_EMPTY; r->inflight--; break; }
+    }
+}
+static void ring_move(ring *r, uint64_t base){                /* new window start: chunks outside it are dropped */
+    r->base = base;
+    for(uint32_t i = 0; i < r->ns; i++){ slot *sl = &r->s[i];
+        if(sl->k >= base && sl->k < base + r->ns) continue;
+        if(sl->st == SL_INFLIGHT) sl->drop = 1; else sl->st = SL_EMPTY; }
+}
+static ring *RINGS[8];
+static long long mono_ms(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000LL + t.tv_nsec / 1000000; }
+static int smb_pump(int ms){                                  /* service the SMB socket once; <0 = connection lost */
+    if(!S) return -1;
+    struct pollfd p = { .fd = smb2_get_fd(S), .events = (short)smb2_which_events(S) };
+    int n = poll(&p, 1, ms);
+    if(n < 0 && errno != EINTR) return -1;
+    smb2_timeout_pdus(S);
+    if(n > 0 && p.revents && smb2_service(S, p.revents) < 0){
+        lg("smb service: %s; reconnecting", smb2_get_error(S)); smb_drop(); return -1; }
+    return 0;
+}
+static void ring_drain(ring *r){                              /* wait until nothing of r is in flight */
+    long long dl = mono_ms() + 40000;                         /* a clock deadline: smb_pump returns on every event */
+    while(r->inflight > 0 && mono_ms() < dl) if(smb_pump(100) < 0) break;
+    if(r->inflight > 0){ lg("ring: %d reads still in flight; dropping the connection", r->inflight); smb_drop(); }
+}
+static void ring_free(ofile *f){
+    ring *r = f->rg; if(!r) return;
+    ring_drain(r);
+    lg("ring '%s': %llu MiB served, %llu chunk reads, %llu re-centres", f->path, (unsigned long long)(r->served >> 20),
+       (unsigned long long)r->fills, (unsigned long long)r->recentres);
+    for(int i = 0; i < 8; i++) if(RINGS[i] == r) RINGS[i] = 0;
+    free(r->mem); free(r); f->rg = 0; R_N--;
+}
+static void ring_new(ofile *f, uint64_t off){
+    if(!R_NS || R_N >= (int)R_MAX || f->rg) return;
+    ring *r = calloc(1, sizeof *r); if(!r) return;
+    r->mem = malloc((size_t)R_NS * CH); if(!r->mem){ free(r); lg("ring: no memory for %u MiB", R_NS); return; }
+    r->f = f; r->ns = R_NS; r->base = off / CH; f->rg = r; R_N++;
+    for(int i = 0; i < 8; i++) if(!RINGS[i]){ RINGS[i] = r; break; }
+    lg("ring '%s': %u MiB, %u reads in flight, from %llu MiB", f->path, R_NS, R_INF, (unsigned long long)(off >> 20));
+    ring_fill(r);
+}
+static void rings_fill(void){ for(int i = 0; i < 8; i++) if(RINGS[i]) ring_fill(RINGS[i]); }
+/* serve [off, off+sz) from the ring; returns a pointer (into the ring or tmp) or 0 = use the sync path */
+static const uint8_t *ring_read(ofile *f, uint64_t off, uint32_t sz, uint8_t *tmp){
+    ring *r = f->rg; uint64_t k0 = off / CH, k1 = (off + sz - 1) / CH;
+    if(k0 < r->base || k0 >= r->base + r->ns + r->ns / 2) return 0;   /* behind, or far ahead: not ours */
+    if(k0 > r->base) ring_move(r, k0);
+    ring_fill(r);
+    for(uint64_t k = k0; k <= k1; k++){
+        slot *sl = &r->s[k % r->ns];
+        /* wait for chunk k: issue it as soon as a read slot is free (after a ring move, dropped chunks may still be in
+         * flight; queueing behind them costs no more than a sync read would, and fetches nothing twice) */
+        long long dl = mono_ms() + 30000;
+        for(;;){
+            if(mono_ms() >= dl){ lg("ring: chunk %llu not here after 30 s", (unsigned long long)k); return 0; }
+            if(sl->k == k && (sl->st == SL_READY || sl->st == SL_ERR)) break;
+            if(!(sl->k == k && sl->st == SL_INFLIGHT && !sl->drop)) ring_fill(r);
+            if(!S || !f->fh || f->gen != S_gen) return 0;       /* reconnected: the sync path reopens the file */
+            if(sl->st != SL_INFLIGHT && r->inflight == 0) return 0;   /* nothing coming (issue failed): sync path */
+            if(smb_pump(100) < 0) return 0;
+        }
+        if(sl->st == SL_ERR && sl->k == k){ sl->st = SL_EMPTY; return 0; }   /* failed read: sync path now, refetched later */
+        if(sl->st != SL_READY || sl->k != k) return 0;
+        uint64_t need_end = off + sz < (k + 1) * CH ? off + sz : (k + 1) * CH;
+        if(need_end - k * CH > sl->len) return 0;              /* short chunk (error/EOF mismatch): sync path */
+    }
+    r->served += sz;
+    const uint8_t *p;
+    if(k0 == k1) p = r->mem + (size_t)(k0 % r->ns) * CH + (off - k0 * CH);
+    else { uint32_t a = (uint32_t)(CH - (off - k0 * CH));
+        memcpy(tmp, r->mem + (size_t)(k0 % r->ns) * CH + (off - k0 * CH), a);
+        memcpy(tmp + a, r->mem + (size_t)(k1 % r->ns) * CH, sz - a); p = tmp; }
+    ring_fill(r);
+    return p;
 }
 
 /* ---- FUSE plumbing ---- */
@@ -231,6 +361,16 @@ static void handle(const uint8_t *req, size_t len){
         uint64_t off = in->offset; uint32_t sz = in->size;
         if(off >= f->size){ reply(u, 0, 0, 0); return; }
         if(off + sz > f->size) sz = (uint32_t)(f->size - off);
+        f->seq = off == f->last_end ? f->seq + sz : 0;
+        if(f->rg){
+            static uint8_t tmp[1u << 18];
+            const uint8_t *p = sz <= sizeof tmp ? ring_read(f, off, sz, tmp) : 0;
+            if(p){ f->last_end = off + sz; reply(u, 0, p, sz); return; }
+            /* outside the ring: a jump that is read on sequentially (2 MiB) moves the ring there */
+            if(f->seq >= (2u << 20)){ f->rg->recentres++; ring_move(f->rg, off / CH); ring_fill(f->rg);
+                const uint8_t *q = sz <= sizeof tmp ? ring_read(f, off, sz, tmp) : 0;
+                if(q){ f->last_end = off + sz; reply(u, 0, q, sz); return; } }
+        } else if(f->seq >= R_ON && R_N < (int)R_MAX && R_NS) ring_new(f, off);
         if(off < f->boff || off + sz > f->boff + f->blen){
             uint32_t win = (f->blen && off >= f->boff && off <= f->boff + f->blen + WIN_SEQ) || off == f->last_end ? WIN_SEQ : WIN_RAND;
             if(win < sz) win = sz;
@@ -241,6 +381,7 @@ static void handle(const uint8_t *req, size_t len){
         reply(u, 0, f->buf + (off - f->boff), sz); return; }
     case FUSE_RELEASE: {
         const struct fuse_release_in *in = (const void *)arg; ofile *f = (ofile *)(uintptr_t)in->fh;
+        ring_free(f);                                            /* drains its reads in flight first */
         if(S && f->fh && f->gen == S_gen) smb2_close(S, f->fh);
         free(f->buf); free(f->path); free(f); reply(u, 0, 0, 0); return; }
     case FUSE_FLUSH: reply(u, 0, 0, 0); return;
@@ -313,8 +454,25 @@ int main(int argc, char **argv){
     lg("mounted %s on %s (read-only)", src, mnt);
     pid_t p = fork(); if(p < 0) return 1; if(p > 0) _exit(0);
     setsid(); int dn = open("/dev/null", O_RDWR); if(dn >= 0){ dup2(dn, 0); dup2(dn, 1); }
+    { const char *e;                                     /* read-ahead ring knobs (see "read-ahead ring") */
+      if((e = getenv("SMBFS_RING_MB"))){ int v = atoi(e); R_NS = v < 0 ? 0 : v > NSMAX ? NSMAX : (uint32_t)v; }
+      if((e = getenv("SMBFS_RING_INF"))){ int v = atoi(e); R_INF = v < 1 ? 1 : v > 16 ? 16 : (uint32_t)v; }
+      if((e = getenv("SMBFS_RINGS"))){ int v = atoi(e); R_MAX = v < 0 ? 0 : v > 8 ? 8 : (uint32_t)v; }
+      if((e = getenv("SMBFS_RING_ON"))){ long v = atol(e); if(v > 0) R_ON = (uint64_t)v << 20; }
+      lg("read-ahead ring: %u MiB x %u max, %u reads in flight, after %llu MiB sequential", R_NS, R_MAX, R_INF,
+         (unsigned long long)(R_ON >> 20)); }
     static uint8_t buf[(1 << 17) + 8192];
     for(;;){
+        if(R_N > 0 && S){                                    /* reads in flight: service them while FUSE is idle */
+            struct pollfd p[2] = { { .fd = F, .events = POLLIN }, { .fd = smb2_get_fd(S), .events = (short)smb2_which_events(S) } };
+            int pn = poll(p, 2, 1000);
+            if(pn < 0 && errno != EINTR){ lg("poll: %d", errno); return 1; }
+            if(S){ smb2_timeout_pdus(S);
+                   if(pn > 0 && p[1].revents && smb2_service(S, p[1].revents) < 0){
+                       lg("smb service: %s; reconnecting", smb2_get_error(S)); smb_drop(); } }
+            rings_fill();
+            if(pn <= 0 || !(p[0].revents & (POLLIN | POLLERR | POLLHUP))) continue;
+        }
         ssize_t n = read(F, buf, sizeof buf);
         if(n < 0){ if(errno == EINTR || errno == EAGAIN || errno == ENOENT) continue;
                    if(errno == ENODEV){ lg("unmounted, exiting"); return 0; } lg("fuse read: %d", errno); return 1; }
