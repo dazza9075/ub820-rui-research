@@ -1,5 +1,9 @@
 # DP‑UB820 — native video player: build plan (routes, API, skeleton)
 
+> **Historical (2026-11-26).** This is the plan written before the first live run. Route A (VcAv) and the "PARKED"
+> live steps (picture on HDMI, real containers through ffmpeg, audio and A/V sync) were all working by 2026-11-28.
+> Since 2026-11-30 the DIVX route is used again, per file. The current state is in [NATIVE-PLAYER.md](NATIVE-PLAYER.md).
+
 Goal: a homebrew **native** media player on the UB820 that decodes a file and shows video on the HDMI
 output, using the player's own decode hardware. Everything below is from static analysis of the stock
 binaries (`omplayer`, `vcavsrv`, `mocserver`) and the vendor libs. **Live playback testing is PARKED** —
@@ -78,7 +82,7 @@ Flagged as a longer‑term spike.
 ## Milestones (live steps marked PARKED — need user to watch the output)
 1. [done, static] Full decode API mapped (VcAv + AVD_*).
 2. [buildable now] Skeleton VcAv player that opens a stream, feeds a raw HEVC/H264 ES file, ctrl‑starts.
-   See `poc/player_skeleton.c`.
+   See [`examples/native/player_skeleton.c`](../examples/native/player_skeleton.c).
 3. [PARKED‑live] Fire the skeleton on a short raw ES → confirm video appears on HDMI.
 4. [PARKED‑live] Add ffmpeg demux so it plays real containers.
 5. [PARKED‑live] Audio path + A/V sync.

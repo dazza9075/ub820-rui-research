@@ -59,5 +59,33 @@ deployed as `/conf` data over a tmpfs overlay, so no reflash is needed to iterat
 - "Boot Without Patches" is **one-shot**. The init deletes the flag *before* skipping the
   experimental code, so a crash can't make it sticky. This is separate from the sticky
   auto-rollback marker, which is set when the UI fails its health check.
-- The home menu's own item list lives in opaque engine bytecode (no readable strings), so adding a
-  carousel entry would need a bytecode decoder first.
+- The home menu's own item list lives in opaque engine bytecode (no readable strings). **Correction
+  (2026-11-29):** no bytecode decoder is needed to change a carousel tile. Wrapping the global `require()`
+  and then the item package's `getItemInfo(id)` from our `home.js` replaces one tile (Home Network → Media).
+  See [NATIVE-PLAYER-POLISH.md](NATIVE-PLAYER-POLISH.md) §13.
+
+## Media library in the panel (2026-11-28 to 2026-11-30)
+
+The panel became the TV front end of the native media player ([NATIVE-PLAYER.md](NATIVE-PLAYER.md)). It uses the
+same method as above: the view asks the localhost backend, and the backend answers with an encrypted module.
+
+- **Entry points:** the home-screen "Media" tile, which replaces Home Network (see above), and a "Media: Video and
+  Music" row in the panel. Both open a chooser with **Video Player** and **Music Player**.
+- **Video Player:** the sources (USB and each NAS share), folders with an A-Z jump, an on-screen keyboard search over
+  the whole library, up to 5 "Continue" rows with a resume-or-restart choice, "Reconnect NAS shares", and a lossless
+  audio row. OK on a file starts the native player, which takes over the screen. On the HD route the panel is still
+  there after the stop.
+- **Music Player:** album-art grid, artists, album pages, now playing and queue ([MUSIC-PLAYER.md](MUSIC-PLAYER.md)).
+  Cover images load from the web remote's port on 127.0.0.1.
+- **Shared look:** breadcrumb header with position, colour-coded rows, a status line and a key-hint line. Colour keys:
+  RED = now playing, GREEN = the other player, YELLOW = rescan. BLUE is avoided, because the home launcher also reacts
+  to it and the next RETURN then closed the panel.
+- **Backend:** the backend CGI only forwards allowlisted actions to `media.cgi` and `ub820music.sh` (`tv` / `tvctl`
+  output). Only numeric index paths and fixed words are passed on, never file names. State changes need POST plus the
+  per-device token, as before.
+- **Timers:** the music pages refresh on a 2 s timer while the library is being built. Timers created from key
+  handlers fire; timers created while the view is being built don't (see above).
+- **Pace remote keys sent over the LAN.** Keys sent 0.4 s apart were partly dropped, and an OK landed on the wrong row
+  and turned SSH off. Send panel keys ≥ 1.3 s apart, and check the screen before any OK.
+
+The panel's view script and its backend CGI are not in this repo, because the CGI carries the per-device module key.

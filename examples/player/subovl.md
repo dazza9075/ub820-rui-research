@@ -106,6 +106,12 @@ u32 rlelen; u32 pal[npal] (0xAARRGGBB); rle}` (padded to 4). RLE per row: `c < 1
   union box; the other slot is repainted whenever the boxes intersect (keeps "Paused", the panel and messages intact).
 * OSD message: `/tmp/ub820osd.msg` is shown in the top slot for 4 s after it is written (with the time line under it
   while paused / after a seek). Writers: ub820keys (AUDIO), ub820sub.sh (SUBTITLE, web), media.cgi (`?sw=`).
+* Subtitle delay nudge (2026-11-30): `/tmp/ub820sub.delay` = seconds (+ = later, max ±30), re-read whenever its mtime
+  changes. ub820keys writes it (UP = +0.25 s, DOWN = −0.25 s, step `UB820_SUBSTEP` ms), and ub820run.sh clears it at
+  each film start; it is kept over seeks. Shown as "Subtitle delay: +0.25 s (later)". Text and bitmap tracks.
+* Known gap (2026-11-30): subovl is built without `-D_FILE_OFFSET_BITS=64`, so `stat()` on a sidecar `.srt` fails
+  with EOVERFLOW on NFS exports with 64-bit inode numbers, and the sidecar never loads. Embedded tracks are not
+  affected (they are extracted to /tmp). Fix: rebuild with `-D_FILE_OFFSET_BITS=64`.
 * Skip-time display (2026-11-29, see [`docs/NATIVE-PLAYER-POLISH.md`](../../docs/NATIVE-PLAYER-POLISH.md)): `/tmp/ub820osd.seek` = `target dur dir`, written by ub820keys
   at every seek press (and by media.cgi `?seek=`), shows `» 1:07:33 / 2:28:49` with the bar at the target while it is
   < 6 s old and newer than this overlay. A new session with base > 1 s shows it from its start until the first picture

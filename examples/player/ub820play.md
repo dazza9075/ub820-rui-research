@@ -33,7 +33,9 @@ ub820play [options] <file.ts | ->          (- = stdin)
 |---|---|---|
 | `--codec mpeg2\|h264\|vc1\|hevc\|vp9` | from the PMT | VIDEO property +0x11 (0 / 2 / 3 / 4 / 5). VP9 has no TS stream_type, so it must be given explicitly. |
 | `--4k` | | 4KOTT routing: SW_VIDEODL (0x13) + play mode 8. Required for UHD. **The home UI is torn down** (see Known limits). |
-| `--hd` | yes | DIVX routing: SW_DIVX (0x12) + play mode 7. For ≤ 1080p. The home survives, and the video shows only through an alpha hole in the OSD. |
+| `--hd` | yes | DIVX routing: SW_DIVX (0x12) + play mode 7. For ≤ 1080p SDR. The home survives under the video. Since 2026-11-30 the launcher picks this route per file (see [docs/HD-ROUTE-AND-24P.md](../../docs/HD-ROUTE-AND-24P.md)). |
+| `--vf CODE` | off | HDMI mode preset (2026-11-30). After the open-time placeholder report and before PLAY, report the film's MOC VideoFormat (`0x98`/`0x10` = CODE) and wait for HDMI 0xef to settle, then `UB820_VFSETTLE` ms more. Since 2026-12-01: if HDMI has not switched after `UB820_VFRETRY` ms (7000), the format is reported once more, and the wait is capped at `UB820_VFWAIT` ms (14000). No wait when the output is already 4K24P. At teardown the neutral placeholder is reported back. |
+| `--jukebox` | | audio-only mode: raw s16le stereo PCM through libavd's jukebox, no video and no vcavsrv (see [Jukebox mode](#jukebox-mode-audio-only-2026-11-30)) |
 | `--vpid PID` | PMT, else 0x1011 | video PID that TDAV filters (VIDEO property +0x02) |
 | `--pcrpid PID` | PMT, else 0x1011 | PCR PID. Used for pacing, and written to VIDEO +0x06 / AUDIO +0x0e (the server ignores both). |
 | `--apid PID\|none` | first playable PMT audio track | Audio PID. `none` = video-only: the proven start (VIDEO property 5). |
@@ -43,7 +45,7 @@ ub820play [options] <file.ts | ->          (- = stdin)
 | `--ctl PATH` | `/tmp/ub820play.ctl` | control FIFO (`""` = off) |
 | `--status PATH` | `/tmp/ub820play.status` | status file (`""` = off) |
 | `--block BYTES` | 4194280 | bytes per write, 96256 … 4194280 (rounded to whole packets) |
-| `--max-writes N` | 300 | writes per vcavsrv session (the FeedDec transfer limit) |
+| `--max-writes N` | unlimited | writes per vcavsrv session. The old 300-transfer limit came from unread server events, which the player now drains; `UB820_DRAIN=0` brings back the 300 limit for tests. |
 | `--max-inflight N` | 1 | write only while the FeedDecs in flight are ≤ N (0 … 2). The default is clamped so that the in-flight blocks fit the ~9 MiB ring. An explicit value is used as given (2 = the server's own gate). The value in effect is logged. |
 | `--watchdog SECONDS` | 20 | kill the player and restore the home routing if the main loop is wedged (0 = off) |
 | `--size WxH`, `--fps F` | 1920x1080, 24 | VIDEO property +0x18/+0x1c/+0x28. Only the size class (SD / ≤720 / above) and rate > 50 fps matter to `do_avd_start`. These are the skeleton's proven values; their effect in TS mode is unverified. |
@@ -59,7 +61,10 @@ ub820play [options] <file.ts | ->          (- = stdin)
 | `VMOCHOMEOSD=0` | skip the home OSD preset in the restore |
 | `VPOOLCHK=0` | do not query the ACE memory pool (`/dev/fb6`) |
 | `UB820_LOGTS=1` | prefix each log line with `[wall ms % 1e8]`, the same clock as `mocpoll` |
-| `UB820_WARMUP=0`, `UB820_SYNCHOLD`, `UB820_SYNCEST`, `UB820_WARMMUTE=0` | warm-up start: off / HDMI-stable hold (5000 ms) / restart-to-picture estimate (1000 ms) / no video mute |
+| `UB820_WARMUP=0\|auto`, `UB820_SYNCHOLD`, `UB820_SYNCEST`, `UB820_WARMMUTE=0` | warm-up start: off or `auto` (only when the `--vf` preset did not reach 4K24P; what the launcher sets since 2026-11-30) / HDMI-stable hold (5000 ms) / restart-to-picture estimate (1000 ms) / no video mute |
+| `UB820_VFTYPE` | stream type of the `--vf` report (default 0x19; the HD route uses 0x16, the DIVX attribute table) |
+| `UB820_VFWAIT`, `UB820_VFRETRY`, `UB820_VFSETTLE` | `--vf` timing: total wait for the HDMI switch (14000 ms), re-report after (7000 ms), extra settle after the switch (2500 ms) |
+| `UB820_SLOWMSG`, `UB820_SLOWSECS`, `UB820_SLOWMARK` | slow-input hint (2026-11-30). When the lead stays below 0.5 s for 8 s in a row while the block is still filling from the input, with at least 2 early partial writes, and not within 15 s of PLAY, a reopen or an audio switch, the player writes the text (default "Network too slow for this file"; `""` = off) to the OSD message file once. The marker file (default `/tmp/ub820run.slowwarn`) keeps it to once per film across sessions. The launcher clears it at each film start and turns the hint off for software video transcodes. |
 | `UB820_ASWGUARD` | audio-switch guard window in s (45) |
 | `UB820_REOPEN_PREREAD` | read-ahead in MiB before PLAY after a `reopen` (4; capped at 1.5 s) |
 
@@ -211,7 +216,39 @@ state=playing pos=12.345 elapsed=13.745 bytes=46137080 in=48234220 writes=11/300
 
 ## Known limits
 
-* **4KOTT kills the home UI.** The restore brings back the pool and `ACEMGR Run`, but not the home's ADS resources; this is an open issue. A ≤ 1080p `--hd` run leaves the home intact. **Do not use the YouTube DIAL start/stop for recovery:** it leaves a SysV semaphore held and AVD in a bad state (LOG 2026-11-27 ~18:30).
+* **4KOTT tears down the home UI.** ub820play's own restore brings back the pool and `ACEMGR Run`, but not the home's ADS resources. The launcher runs `homerestore` after a 4KOTT session, which brings the home back (2026-11-28). A ≤ 1080p `--hd` run leaves the home intact. **Do not use the YouTube DIAL start/stop for recovery:** it leaves a SysV semaphore held and AVD in a bad state (LOG 2026-11-27 ~18:30).
 * **A vcavsrv crash while AVD is open needs a reboot.** It leaves stale SHMAVD/avccdd state behind. rc 8 at the health probe is the symptom.
 * **Seeking** is the `reopen` command (in-session). It lands on the keyframe before the target, so up to one GOP is repeated. The classic stop + `ffmpeg -ss` restart is kept as a fallback (`UB820_FASTSEEK=0` in the launcher).
 * **Validation so far:** the player was only exercised on the host, against stub vcavsrv/MOC libraries. Tested: file and stdin input, a tiny file, garbage and mid-stream resync, SIGTERM, every FIFO command, the 290/300 limit, halt, the watchdog, kill -9 recovery and A/V track switching. Since then it has run on the device daily (4K HDR, seeks, switches, warm-up start).
+
+## Jukebox mode (audio only, 2026-11-30)
+
+`ub820play --jukebox [--ctl P] [--status P] [--rate 48000|44100] <pcm | ->` plays raw **s16le stereo PCM** with no
+video and **without vcavsrv**. It uses libavd's jukebox (`AVD_Open` JUKEBOX, `AVD_StartJukebox` a_type 0x14 = LPCM),
+fed through rtsc buf → ch → stout00 → `/dev/dtv/tdavav0`, which is the stock USB player's WAV path. The process is
+still named `ub820play`, so `pidof ub820play`, the ctl FIFO and the status file work as they do for films. Background:
+[docs/MUSIC-PLAYER.md](../../docs/MUSIC-PLAYER.md).
+
+* **ctl:** `stop`, `pause`, `resume`, `reopen <fifo|file> <gen>` (drops the queued audio and restarts the jukebox at
+  the same sample rate, ~0.2 s), `status`.
+* **status:** `state=prebuffer|playing|draining|done[-paused] pos= elapsed= bytes= lead= inflight= codec=pcm
+  route=jukebox audio=pcm/48000 rc= [reason=] [seek=G:ok|refused|failed]`. `pos` is the seconds of the current
+  generation actually played. The clock is anchored to the audio buffer's read pointer once per generation.
+* **Exit codes:** 0 end or `stop`; 3 libraries; 20 `AVD_Open`; 21 `AVD_StartJukebox`; 22 rtsc/TDAV setup or a write;
+  23 no drain (the decoder never read the audio buffer); 24 input; 128+N signal.
+* **Environment (debug):**
+  * `UB820_JB_STEP=1|2`: open/close only, or start/stop without a feed.
+  * `UB820_JB_ENDIAN` (1 = little endian, the default; 0 = big), `UB820_JB_ATYPE` (0x14), `UB820_JB_CHCODE` (2),
+    `UB820_JB_QCODE` (1).
+  * `UB820_JB_LEAD_MS` (1500): audio kept ahead of the play clock.
+  * `UB820_JB_ROUTE`: the MOC routing.
+    * `divx` (the default) is the film / black-video routing: play mode 7, the DIVX widget and `BindDecoder(0, 0x12)`,
+      restored at exit like a film.
+    * `audio` is only `BindDecoder(0, 0x17)`, as the stock MP3 player does.
+    * `none` skips routing.
+    * `divx` and `audio` also send the stock player's 9-attribute PCM stream report.
+  * `UB820_JB_REOPEN_RESTART` (1), `UB820_JB_EVENTS` (0 = no AVD event thread), `UB820_JB_NODRAIN_FAIL` (1),
+    `UB820_JB_STALL_MS` (6000).
+* **Status:** the decoder consumes the PCM in real time (its read pointer advances at exactly 192 kB/s), but nobody
+  has listened to it on HDMI yet. The music player uses it only when the opt-in flag is set, and falls back to the
+  black-video path if it fails.

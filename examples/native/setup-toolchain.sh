@@ -3,7 +3,7 @@
 # Uses zig (self-contained; lets us target arm-linux-gnueabihf with glibc 2.20, matching the device).
 # Touches only /opt/zig and /usr/local/bin/zig. Verifies the download SHA-256 from ziglang.org.
 #
-#   Run:  sudo bash ~/ub820-research/poc/setup-toolchain.sh
+#   Run:  sudo bash examples/native/setup-toolchain.sh
 #
 set -euo pipefail
 

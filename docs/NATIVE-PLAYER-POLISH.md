@@ -5,6 +5,11 @@ Method notes for the second day of the native player ([NATIVE-PLAYER.md](NATIVE-
 
 Tags: **[C]** = measured on the device or read in code, **[I]** = inferred, **[PC]** = tested on the PC only.
 
+> **Superseded in part (2026-11-30 to 2026-12-01).** The warm-up start (§3) is now a fallback only: the HDMI mode is
+> set before PLAY, as the disc player does it, with a retry since 2026-12-01 ([HD-ROUTE-AND-24P.md](HD-ROUTE-AND-24P.md)
+> §2). The boot loader (§12) now links the bundle from flash instead of copying it to RAM
+> ([DIAGNOSTICS.md](DIAGNOSTICS.md) §1). The lossless switch is now automatic when the Setup says Bitstream.
+
 Measuring tools used throughout:
 * `mocpoll PERIOD_MS SECS attr...` (`mocpoll.c`, read-only). It polls mocserver's monitor attributes in one RPC session
   (fast enough for 40 ms) and prints a line on every change. Useful attributes: 0xef (HDMI video format: 65 = 4K60P,
@@ -60,6 +65,9 @@ The vcavsrv session, the MOC route and the HDMI mode are all kept.
 * After the fix: 24.0 pictures/s at the start, after an in-session seek and after an audio switch, for both test films.
 
 ## 3. Start: warm-up session hidden behind an opaque loading screen [C]
+
+*Since 2026-11-30 this runs only when the HDMI preset did not reach 4K24P (`UB820_WARMUP=auto`). See
+[HD-ROUTE-AND-24P.md](HD-ROUTE-AND-24P.md) §2.*
 
 **Problem.** The session's first picture makes vcavsrv report the film's format, and mocserver switches HDMI
 (e.g. 4K50P → 4K24P). The TV is then black for ~2 s while it locks. At a fresh vcavsrv, the first picture is also
@@ -203,7 +211,8 @@ playback. Override it with `UB820_SUBKEY=0x..`.
 * One line in the existing `/conf/user-tweaks.sh` hook starts `ub820boot.sh` detached, but only if the flag
   `/conf/ub820media.autoload` exists. Recovery boots that skip user tweaks skip it too.
 * `ub820boot.sh` is idempotent: a pid lock, flat names only, and it skips files that already match. Per MANIFEST
-  line, it copies the file to `/tmp` and verifies the md5. Then it starts the LAN web remote, mounts the USB stick
+  line, it copies the file to `/tmp` and verifies the md5. **Since 2026-11-30 it verifies the file in `/work` and
+  symlinks it into `/tmp` instead** (frees ~23 MB of RAM; `touch /conf/ub820media.copy` goes back to copies). Then it starts the LAN web remote, mounts the USB stick
   read-only (waits ≤ 60 s), waits for an IPv4 address (≤ 120 s) and mounts the NAS shares.
 * Verified by a real reboot: 44 files, web remote, USB and 3 shares up 13 s after the loader started.
 * Turn it off with `rm /conf/ub820media.autoload`.
