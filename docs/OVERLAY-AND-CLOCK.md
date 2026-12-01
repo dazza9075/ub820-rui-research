@@ -53,3 +53,6 @@ end to end live (server spawn, mode, handles, codec, chunked ES write, teardown)
 screen the decoder channel cannot be opened (`AVCC_Open VDEC DDOPEN -2`). The stock USB player
 does not use vcavsrv: its `fmpsrv` drives libavd in-process through the `lavd` iosc bridge with
 explicit lock/unlock. Acquiring the decoder is the current open item.
+
+**Update:** solved on 2026-11-27/28. With MOC routing the decoder is visible, and raw TS feeding (stream type 0) plays
+full-length films. See [NATIVE-PLAYER.md](NATIVE-PLAYER.md).

@@ -76,11 +76,11 @@ ffmpeg -i file.mkv -map 0:v:0 -map 0:a:0 -c copy -f mpegts -streamid 0:4113 -str
 ```
 
 - This gives video on 0x1011 (with PCR) and audio on 0x1100.
-- **Audio is only played for AC-3, E-AC-3, AAC and MPEG audio.** DTS, DTS-HD, TrueHD and LPCM cannot be reached through vcavsrv. The player then warns and plays video only. To keep the sound, transcode it: `-c:a eac3 -b:a 640k` (or `-c:a ac3 -b:a 640k`).
-- **The A/V mode is not verified live yet.** If a run with audio shows no picture or stalls, add `--apid none` to fall back to the proven video-only path. Better still, drop `-map 0:a:0`.
+- **Audio is only played for AC-3, E-AC-3, AAC and MPEG audio** with a stock vcavsrv. DTS, DTS-HD, TrueHD and LPCM cannot be reached through it, so the player warns and plays video only. (Since 2026-11-28 the launcher binds patched vcavsrv copies for lossless bitstream; see [docs/NATIVE-PLAYER.md](../../docs/NATIVE-PLAYER.md).) To keep the sound, transcode it: `-c:a eac3 -b:a 640k` (or `-c:a ac3 -b:a 640k`).
+- **The A/V mode has been verified live since 2026-11-28.** If a run with audio still shows no picture or stalls, `--apid none` falls back to the video-only path.
 - Extra tracks for switching: `-map 0:a:1 -streamid 2:4353` (0x1101), and so on.
 - Add `-mpegts_flags +resend_headers` if the stream may be joined mid-way.
-- A ≤ 1080p file uses `--hd` (the default) together with the launcher's alpha-hole window.
+- A ≤ 1080p SDR file uses `--hd` (the default). The 2026-11-28 launcher used an alpha-hole window for it; since 2026-11-30 subovl owns plane 7 during play instead (see [docs/HD-ROUTE-AND-24P.md](../../docs/HD-ROUTE-AND-24P.md)).
 - Wrap the launcher around this: flipwin before and after (gwin re-points plane 7 about 3 s after the use-case change), then wait for the player to exit.
 - Before starting, if no vcavsrv is running, remove a stale `/tmp/vcavsrv.alive` (as `vtest.sh` does). A crashed vcavsrv leaves it behind, and the next one then waits for ever.
 
@@ -118,11 +118,11 @@ ffmpeg -i file.mkv -map 0:v:0 -map 0:a:0 -c copy -f mpegts -streamid 0:4113 -str
    - A frozen clock with nothing pending (the block is still filling from a slow input) is logged as an UNDERRUN and the player keeps waiting.
    - No picture within 10 s + lead after PLAY → rc 11, with a hint (wrong codec or PID; in A/V mode, a missing audio PID).
    - None of this runs while paused.
-8. **Session limit.** vcavsrv delivers only 300 FeedDec transfers per session, and one write is one transfer. So:
+8. **Session limit (historical, solved 2026-11-28).** The limit came from unread server events filling the client socket; the player now drains them before each write, and `--max-writes` defaults to unlimited. With `UB820_DRAIN=0` or an explicit `--max-writes`, the old behaviour applies: vcavsrv delivers only 300 FeedDec transfers per session, and one write is one transfer. So:
    - 290 writes logs a WARNING.
    - At `--max-writes` (300) the player stops feeding, plays out what was delivered and exits with **rc 12**. The log gives `resume at input byte N (PCR t s)`.
    - At 4 MiB per write that is ~1.26 GB: about 6.7 min at 25 Mbps, about 2.8 min at 60 Mbps.
-   - **TODO: seamless renewal.** Untested candidates (findings/vcav-ts-40mb.md §5d, vcav-audio.md §6):
+   - (Superseded by the event drain.) Seamless-renewal candidates considered before the cause was found:
      - A/V mode may itself retire the transfer entries. The first A/V run should check this with `--block 96256`: if it plays past ~31 MB, the limit is gone. Then raise `--max-writes`.
      - Otherwise, a STREAM `0x8004d61a` TermFeed re-arm + STREAM_IOCPLAY at in-flight 0 (with a visible glitch).
 9. **Signals.** SIGTERM/SIGINT/SIGHUP are only delivered inside `pselect()`, never in the middle of a VcAv call. The original mask is restored around `VcAvCreate()`, so a vcavsrv the player spawns does not inherit the blocked set. They give a clean teardown and **rc 128+signal**. SIGPIPE is ignored.
@@ -174,7 +174,7 @@ warm-up off. In-session seeks and switches never warm up.
 `/tmp/ub820play.status` is rewritten about once a second, and on `status`, via a temp file + rename. It is one line:
 
 ```text
-state=playing pos=12.345 elapsed=13.745 bytes=46137080 in=48234220 writes=11/300 lead=3.120 inflight=0 codec=hevc route=4k audio=0x1100/eac3 rc=-
+state=playing pos=12.345 elapsed=13.745 bytes=46137080 in=48234220 writes=11/2147483647 lead=3.120 inflight=0 codec=hevc route=4k audio=0x1100/eac3 rc=-
 ```
 
 | field | meaning |

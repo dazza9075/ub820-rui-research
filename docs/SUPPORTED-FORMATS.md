@@ -117,7 +117,8 @@ The **POP-UP MENU** key cycles the subtitles: off → track 1 → track 2 … �
 | NAS over NFS v3, read-only | ✅ | the default since 2026-11-30; several servers and shares |
 | NAS over SMB2/3, read-only (own FUSE client) | ✅ | per server, or as a fallback when NFS fails |
 | DLNA server ("Home Network") | ❌ | use Panasonic's own player for DLNA |
-| Music files (MP3, FLAC, AAC/M4A, ALAC, Ogg Vorbis, Opus, WAV, AIFF, WMA, MKA, MP2) | ✅ | the music player (2026-11-30): albums, artists, queue, shuffle, repeat; gapless; output Dolby Digital 2.0 by default |
+| Music files: MP3, FLAC | ✅ | the music player (2026-11-30): albums, artists, queue, shuffle, repeat; gapless; output Dolby Digital 2.0 by default |
+| Music files: AAC/M4A, ALAC, Ogg Vorbis, Opus, WAV, AIFF, WMA, MKA, MP2 | 🟡 | indexed, and the music ffmpeg has the decoders; no file of each tested |
 | Photo files | ❌ | not handled; use Panasonic's player |
 | Long films (the old 300-transfer session limit) | ✅ | solved: the limit was unread server events, which the player now drains |
 | Slow network | ✅ | a 96 MB RAM read-ahead buffer rides out dips; "Network too slow for this file" is shown once if the input can't keep up |
@@ -125,5 +126,5 @@ The **POP-UP MENU** key cycles the subtitles: off → track 1 → track 2 … �
 | Resume ("Continue" list, newest 4) | ✅ | a play under 60 s keeps the old point |
 | Front panel shows PLAY + running time | ✅ | |
 | Loading screen hides the start-up | ✅ | very short blinks are possible while the TV changes mode; fewer on the HD route |
-| Subtitle delay (UP/DOWN = ±0.25 s) | ✅ | 2026-11-30 |
+| Subtitle delay (UP/DOWN = ±0.25 s) | 🟡 | 2026-11-30; the on-screen message and the log were checked, the shift itself not yet by eye |
 | Starts from the home-screen "Media" tile | ✅ | opens a chooser: Video Player or Music Player |

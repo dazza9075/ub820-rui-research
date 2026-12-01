@@ -93,4 +93,4 @@ same method as above: the view asks the localhost backend, and the backend answe
 - **Pace remote keys sent over the LAN.** Keys sent 0.4 s apart were partly dropped, and an OK landed on the wrong row
   and turned SSH off. Send panel keys ≥ 1.3 s apart, and check the screen before any OK.
 
-The panel's view script and its backend CGI are not in this repo, because the CGI carries the per-device module key.
+The panel's view script and its backend CGI are not in this repo, because the CGI carries a module key.

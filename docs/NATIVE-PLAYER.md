@@ -12,7 +12,7 @@ inline. Method and tooling only: no Panasonic binaries, keys or firmware in this
 - **2026-11-30, [MUSIC-PLAYER.md](MUSIC-PLAYER.md):** the music player, its library index and the audio-only jukebox.
 - **2026-11-30, [DIAGNOSTICS.md](DIAGNOSTICS.md):** the memory footprint (bundle linked from flash), the Prime Video
   crash (console log level), and the kernel-log tools.
-- **2026-11-30, [§ Streaming, NAS and stop fixes](#streaming-nas-and-stop-fixes-2026-11-30)** below: the read-ahead
+- **2026-11-29 night to 11-30, [§ Streaming, NAS and stop fixes](#streaming-nas-and-stop-fixes-2026-11-29-night-to-2026-11-30)** below: the read-ahead
   buffer, NFS, Wi-Fi steering and the HOME-stop hang fix.
 
 ## Architecture
@@ -55,7 +55,7 @@ Measured with a decoder-clock log (`UB820_ELLOG`). A stall shows up as the elaps
 
 ## Remote control during playback
 
-The 4KOTT route tears down the home UI, so no app gets the remote's keys. Every key source ends in one router inside apl_mgr: IR (`/dev/dtvrec/rmcd`), CEC and LAN.
+The 4KOTT route tears down the home UI, so no app gets the remote's keys. (On the HD route, since 2026-11-30, the home stays alive under the film; the daemon then also blocks OK, LEFT and RIGHT from apl_mgr, see [HD-ROUTE-AND-24P.md](HD-ROUTE-AND-24P.md) §1.3.) Every key source ends in one router inside apl_mgr: IR (`/dev/dtvrec/rmcd`), CEC and LAN.
 - `examples/player/ub820keys.c` opens a **perf hardware breakpoint** (`PERF_TYPE_BREAKPOINT`, execute) on that router instruction in every apl_mgr thread.
 - At each hit it reads the key code from apl_mgr's memory (`/proc/<pid>/mem`) and maps it to player commands.
 - It refuses to attach unless the instruction bytes match the expected firmware build.
@@ -146,7 +146,7 @@ Build: `zig cc -target arm-linux-gnueabihf.2.20 -O2 -s X.c -o X -ldl` (subovl al
 
 The current, tabulated list is [SUPPORTED-FORMATS.md](SUPPORTED-FORMATS.md).
 
-## Streaming, NAS and stop fixes (2026-11-30)
+## Streaming, NAS and stop fixes (2026-11-29 night to 2026-11-30)
 
 **Read-ahead buffer (`ub820buf`).**
 

@@ -58,7 +58,7 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
 - Screenshots ([SCREENSHOTS.md](docs/SCREENSHOTS.md)).
 - Evening: **HDMI mode set before PLAY**, as the disc player does it. Launch to picture went from ~25 s to 13-17 s,
   and the warm-up restart is now only a fallback ([HD-ROUTE-AND-24P.md](docs/HD-ROUTE-AND-24P.md) §2).
-- Night:
+- Night (into 2026-11-30):
   - Lossless becomes automatic when the Setup says Bitstream (read-only key-store read).
   - Subtitle delay nudge.
   - The SMB client gets a pipelined read-ahead ring.
@@ -85,7 +85,7 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
     Panasonic's code. The change was reverted the same day.
   - The `exception-trace` serial spam is silenced.
   - A live kernel-log stream, `kdiag.sh` and a health watcher ([examples/diag/](examples/diag/README.md)).
-- Not published (see README): the Wi-Fi regulatory-domain work, firmware image builds, and the kernel-module ioctl
+- Not published in this repo: the Wi-Fi regulatory-domain work, firmware image builds, and the kernel-module ioctl
   tracer.
 
 ## 2026-12-01

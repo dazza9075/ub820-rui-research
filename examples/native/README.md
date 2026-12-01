@@ -17,5 +17,9 @@ Log with `write(2)` only — referencing libc `stdout`/`stderr` globals crashes 
 | `exmemread.c` | read the OSD plane VRAM (screenshot the live UI) |
 | `exmemdraw.c` | write ARGB pixels to the live OSD plane |
 | `tiwintest.c`, `tiwinsweep.c` | gserver client-window experiments (shows why that path is off-screen) |
-| `losd0draw.c`, `gfxenable2.c` | free-plane overlay attempt (open item: plane enable) |
+| `losd0draw.c`, `gfxenable2.c` | free-plane overlay attempt (did not show; superseded by the plane-7 method below) |
+| `iosdprobe.c`, `flip7.c`, `ovl.c`, `flipwin.c` | plane-address probe and the working plane-7 overlay proofs ([OVERLAY-AND-CLOCK.md](../../docs/OVERLAY-AND-CLOCK.md)) |
+| `clockovl.c` | the on-screen clock daemon |
+| `hdmiedid3.c` | read the connected sink's raw EDID through the vendor getter |
+| `player_skeleton.c`, `vtest.sh` | the first VcAv player scaffold (2026-11-26, historical; the working player is [`examples/player/ub820play.c`](../player/ub820play.c)) |
 | `capture_p010.sh`, `render_frame.py` | locate + dump + attempt-render the VOC video output buffer |

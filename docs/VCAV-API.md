@@ -309,6 +309,11 @@ The prebuffer-before-play order, and the final `Ctrl(1)` to restore boot state (
 
 ## 8. Still unknown
 
+**Update (2026-11-28):** the working player feeds **raw 188-byte TS (stream type 0)**, which sidesteps the chunk, PTS
+and header-chunk questions below. The arg of `0x8004d606` (PLAY) turned out to be ignored: the server overwrites it
+with the paired video/audio fds. A/V start, the audio codec values and the 300-transfer limit are covered in
+[NATIVE-PLAYER.md](NATIVE-PLAYER.md). The list is kept as it was written.
+
 - Chunk PTS units and timebase (90 kHz assumed), and the exact meaning of chunk types 1 vs 3, and of stream types 3 vs 4 vs 5.
 - Whether vcavsrv's rtsc path needs SPS/PPS(/VPS) as separate header chunks (bit 8 / +0x19), or accepts them inline in the first AU.
 - What `0x8004d606`'s 0x80-byte arg holds beyond byte0=2.

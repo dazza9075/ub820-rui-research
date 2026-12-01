@@ -47,6 +47,9 @@ is engine-internal. Resolve by: static analysis of the engine's cipher routine; 
 inside an existing known-key module's load chain; or replacing an existing view (delete its `.js.cache`,
 provide a same-key `.js`). Compiled-bytecode views cannot be edited as source.
 
+**Resolved (2026-11-25):** the per-file key is derived statically from the file name (see [CRYPTO.md](CRYPTO.md)),
+so new view files can be encrypted for any path. The admin panel is built this way ([ADMIN-PANEL.md](ADMIN-PANEL.md)).
+
 ## Capture tools
 
 Extract the engine/app binaries from a stock image on your own device: demux the MAIN module into its

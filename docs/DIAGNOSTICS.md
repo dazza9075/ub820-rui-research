@@ -68,8 +68,8 @@ bundle was loaded, and the tools used to find out. PC-side tools: [`examples/dia
 - **The idle load average of ~12 is not CPU work.** Exactly 12 Panasonic kernel threads sleep uninterruptibly, and
   SysRq-W shows them waiting for events. Idle CPU: mocserver uses about 10 % of one core.
 - **Modules work.** A module built against Panasonic's published kernel source (Linux 4.4.8, arm64, with the device's
-  `/proc/config.gz`) loads on the running player; nothing is flashed, and a reboot removes it. A small read-only ioctl
-  tracer built this way was used to compare the stock players with ours (stock-vs-ours traces of film starts and music
+  `/proc/config.gz`) loads on the running player; nothing is flashed, and a reboot removes it. An ioctl tracer built this
+  way (it hooks the 32-bit ioctl syscall slot and logs calls from chosen processes) was used to compare the stock players with ours (stock-vs-ours traces of film starts and music
   playback). Its source is not published here.
 
 ## 5. Tools (PC side)
