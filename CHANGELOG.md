@@ -113,3 +113,6 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
   started. New 3D section: side-by-side/top-and-bottom files should play as ordinary video; Blu-ray 3D (MVC) is
   decoded by the hardware for discs but is not reached from our player yet; 4K MV-HEVC is not expected. All untested
   (no 3D TV).
+- New [IDEAS.md](docs/IDEAS.md): a list of potential work, including suggestions from a forum discussion (PUO off,
+  resume, BD on DVD, TrueHD without a core, fast start / skip First Play, MGVC, region menu, NETFLIX button, DLNA
+  client, 3D).

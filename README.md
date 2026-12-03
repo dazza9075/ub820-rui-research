@@ -60,7 +60,7 @@ these files. Sources are in [`examples/player/`](examples/player/).
 | TV front end | A home-screen "Media" tile and an admin-panel chooser for Video Player and Music Player. |
 
 The full format list is in [SUPPORTED-FORMATS.md](docs/SUPPORTED-FORMATS.md). For open items, see the "Open" sections
-of each doc.
+of each doc; ideas not yet started are in [IDEAS.md](docs/IDEAS.md).
 
 ## Documentation
 
@@ -84,6 +84,7 @@ of each doc.
 | [DIAGNOSTICS.md](docs/DIAGNOSTICS.md) | 2026-11-30: memory footprint, the Prime Video crash, kernel-log tools |
 | [SUPPORTED-FORMATS.md](docs/SUPPORTED-FORMATS.md) | supported formats at a glance |
 | [SCREENSHOTS.md](docs/SCREENSHOTS.md) | TV and web remote screenshots |
+| [IDEAS.md](docs/IDEAS.md) | potential work, including community suggestions |
 | [CHANGELOG.md](CHANGELOG.md) | what changed, by date |
 
 ## Repo layout

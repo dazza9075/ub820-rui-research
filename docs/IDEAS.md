@@ -1,0 +1,45 @@
+# Potential work
+
+Ideas that are not started, or only researched. None of these are promises. Each says roughly where the work would
+be: **UI** = the RUI JavaScript (editable and re-encryptable, [CRYPTO.md](CRYPTO.md)); **native** = ARM binaries,
+which means binary patches or our own native code; **player** = our native media player
+([NATIVE-PLAYER.md](NATIVE-PLAYER.md)).
+
+Items marked *(community)* came from a forum discussion with the author of a UB820 firmware patcher (2026-12-03).
+
+## Disc playback (native)
+
+All of these live in the disc-playback code (`apl_bdv` and friends), which so far has only had the small region-free
+patches. Not looked at yet.
+
+| Idea | Notes |
+|---|---|
+| Real "PUO off" *(community)* | Allow every user operation the disc forbids, not just fast forward. Today skip is often blocked on BD; pressing Stop then Top Menu twice sometimes gets round it |
+| Better resume *(community)* | Make resume work on more Blu-ray discs |
+| BD structure on DVD media *(community)* | The player plays AVCHD on DVD (V1 files) but refuses BD structure on DVD (V2 files). There is no technical reason for that |
+| TrueHD without an AC-3 core on BD *(community)* | Not standard, but there's no reason it shouldn't work, at least as bitstream |
+| Fast start *(community)* | Play the main title straight away (the longest title, or the first of several similar-length titles for series discs), like some older DVD players |
+| Start at the main menu *(community)* | Skip the disc's First Play title and go straight to the main menu. Probably easier than fast start; First Play handling is visible in the code |
+| MGVC on non-Japanese models *(community)* | Lower priority |
+
+## Region
+
+| Idea | Notes |
+|---|---|
+| Region menu instead of key combinations *(community)* | **UI.** The stock Setup menu is native and can't be edited, but our own admin panel ([ADMIN-PANEL.md](ADMIN-PANEL.md)) can host a region page and other settings |
+
+## Remote and background apps
+
+| Idea | Notes |
+|---|---|
+| Netflix background preload off | **Done** 2026-12-01 on the test player (a small tool sends the app manager's own "suspend disable" message; nothing is written to settings). Write-up to follow. Other apps preloading: not checked *(community)* |
+| Disable or remap the NETFLIX button *(community)* | The 424/824 remote's button is easy to hit. The remote input path is known; the button's handling is not mapped yet |
+
+## Our media player
+
+| Idea | Notes |
+|---|---|
+| DLNA client *(community: Panasonic's DLNA player won't even play DD+ 640k, not even as bitstream)* | **player.** Browse a DLNA/UPnP server, then stream over HTTP into the same player. Gives DLNA without Panasonic's format limits. Today the player reads NFS/SMB shares directly |
+| USB / network playback without Panasonic's limits *(community)* | Largely covered by our player (DD+, TrueHD/Atmos, DTS-HD MA, HEVC HDR from NAS and USB, [SUPPORTED-FORMATS.md](SUPPORTED-FORMATS.md)). Unlocking Panasonic's own player is not planned |
+| 3D *(community)* | Side-by-side / top-and-bottom files should play now (TV set to 3D by hand). Blu-ray 3D (MVC) is decoded by the hardware for discs, but how the disc player feeds it and signals 3D over HDMI isn't mapped. 4K MV-HEVC is a different codec and not expected to work. Nobody here has a 3D TV to test with |
+| Hi-res FLAC / LPCM music output | In progress ([MUSIC-PLAYER.md](MUSIC-PLAYER.md)) |
