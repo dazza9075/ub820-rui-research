@@ -6,11 +6,14 @@ the 2026-12-01 retry fix for that preset, and which lossless builds go to which 
 `examples/player/ub820run.sh` and `examples/player/ub820play.c`. Method only: the patched `vcavsrv` copies are made
 locally from your own unit and are not in this repo.
 
-> **Status 2026-12-01 (regression, under investigation):** HD-route films currently play with sound but **no picture**.
-> This was seen on a fresh boot, with and without 24p, with the stock and the lossless `vcavsrv` builds. The 4KOTT route
-> shows a picture for the same files. **Workaround:** create the 0-byte flag `/conf/ub820.no_hdroute`, which sends every
-> film to 4KOTT (as before the HD route existed). The cost is the home-screen flash at the film start. The lossless +
-> 24p → 4KOTT rule in §5 was an early, partial reading of the same fault.
+> **Status 2026-12-03: fixed.** From 2026-12-01, HD-route films played with sound but **no picture**. The cause:
+> on the DIVX use case, mocserver takes the picture geometry from the (decoder 0, type 0x16) stream-attribute table,
+> and after a reboot that table holds an idle default (source 720x576, display size **0x0**). Nothing of ours ever
+> filled it in. `ub820play` now reports the film's size there right after `BindDecoder`: attributes 0x1b/0x1c source
+> height/width, 0x1d/0x1e display height/width, 0x13 aspect (1 = 16:9). It puts the idle default back when the film
+> ends. The launcher passes the size as `VMOCDIVXVID=WxH`. TV-verified: 1280x720; 1920x800 (bars top and bottom);
+> 1488x1080 (bars left and right). The `/conf/ub820.no_hdroute` workaround is no longer needed. The lossless + 24p →
+> 4KOTT rule in §5 was an early, partial reading of the same fault, and is still in place.
 
 **Tags:** [M] = measured on the device, [C] = confirmed in code (disassembly or source), [I] = inferred.
 

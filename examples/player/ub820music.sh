@@ -7,6 +7,9 @@
 #   feeder loop: one ffmpeg-music per queue entry, decoded to 48 kHz s16 stereo PCM, back to back on one pipe (gapless)
 #     | ffmpeg-music: PCM -> AC-3 640k (default) or BD LPCM (opt-in, /tmp|/conf ub820music.lpcm) + the looped still
 #     | FIFO -> ub820play --hd (A/V, PID 0x1100)
+# Opt-in alternatives: jukebox (/tmp|/conf ub820music.jukebox): no video, 48 kHz s16 PCM -> ub820play --jukebox;
+# hi-res (/tmp|/conf ub820music.hires, 2026-12-01, findings/flac-lossless.md): jukebox at each track's own rate and
+# depth (44.1-192 kHz, 16/24 bit, bit-exact for lossless files), one 64-byte format header before every track.
 # Next / prev / jump / seek / shuffle start a new generation into a new FIFO and hand it to the running player with
 # ctl "reopen FIFO G" (same vcavsrv session, no HDMI re-sync). Track positions: the feeder writes a timeline
 # tl.G ("queue index<TAB>stream start s<TAB>start offset s") and ub820play's pos is the stream time of generation G.
@@ -208,14 +211,25 @@ ctlw(){ [ -p $CTL ] || return 1; ( echo "$1" > $CTL ) & _w=$!; _i=0
   while kill -0 $_w 2>/dev/null && [ $_i -lt 20 ]; do $BB usleep 100000; _i=$((_i + 1)); done
   kill -0 $_w 2>/dev/null && { kill $_w 2>/dev/null; return 1; }; return 0; }
 # feed G IDX SS: one generation's feeder (run with stdout = the encoder's stdin)
-feed(){ local G=$1 i=$2 ss=$3 t=0 fails=0 L P d
+feed(){ local G=$1 i=$2 ss=$3 t=0 fails=0 L P d HR=0 F R B C AF
+  [ "$($BB cat $D/mode 2>/dev/null)" = jbh ] && HR=1
   : > $D/tl.$G
   while [ "$($BB cat $D/gen 2>/dev/null)" = "$G" ]; do
     L=$(qline "$i"); [ -n "$L" ] || break
     P=$(printf '%s' "$L" | $BB cut -f2)
     printf '%s\t%s\t%s\n' "$i" "$t" "${ss:-0}" >> $D/tl.$G
     $BB rm -f $D/prog.$G
-    if [ -r "$P" ]; then
+    if [ -r "$P" ] && [ $HR = 1 ]; then   # hi-res: the track's own format, a header first (ub820play --framed)
+      F=$(hr_fmt "$P"); set -- $F; R=${2:-48000}; B=${3:-16}; C=${4:-2}; AF=""
+      # diagnostic: /tmp/ub820music.hires32 sends 24-bit sources as s32le (quant 32, low byte 0: still bit-exact)
+      [ "$B" = 24 ] && [ -f /tmp/ub820music.hires32 ] && B=32
+      [ "$5" = lossy ] && AF="aresample=$R:osf=s16:dither_method=triangular:filter_size=64:phase_shift=10"
+      [ -z "$AF" ] && [ "$1" != "$R" ] && AF="aresample=$R:filter_size=64:phase_shift=10"
+      log "feed $G: queue $i ${P##*/}: ${1:-?} Hz -> $R Hz $B bit ${C}ch${AF:+ (converted)}"
+      printf '%-63s\n' "#UB820-PCM-FMT1 $R $B $C"
+      $FFM -nostdin -v error ${ss:+-ss $ss} -i "$P" -map 0:a:0 ${AF:+-af "$AF"} $([ "$6" = 1 ] || echo "-ac $C") \
+        -c:a pcm_s${B}le -f s${B}le -progress $D/prog.$G - 2>> $D/dec.log < /dev/null
+    elif [ -r "$P" ]; then
       $FFM -nostdin -v error ${ss:+-ss $ss} -i "$P" -map 0:a:0 -af "aresample=48000:osf=s16:dither_method=triangular" -ac 2 \
         -f s16le -progress $D/prog.$G - 2>> $D/dec.log < /dev/null
     fi
@@ -229,14 +243,34 @@ feed(){ local G=$1 i=$2 ss=$3 t=0 fails=0 L P d
   done
   printf 'end\t%s\n' "$t" >> $D/tl.$G; }
 lpcm_on(){ [ -f /tmp/ub820music.lpcm ] || [ -f /conf/ub820music.lpcm ]; }
+# hi-res (opt-in, implies the jukebox): /tmp or /conf ub820music.hires (0 bytes)
+hr_on(){ [ -f /tmp/ub820music.hires ] || [ -f /conf/ub820music.hires ]; }
+# hr_fmt FILE -> "SRC_HZ HZ BITS CH lossy|lossless SAMECH": the jukebox format for this track (stock WAV jukebox limits,
+# libmpc mpc_fmd_SetAudioInf_wav: 44.1/48/88.2/96/176.4/192 kHz, 16/24/32 bit, mono/stereo). Lossless sources keep
+# rate and depth (no filter: bit-exact); >192 kHz halves to 176.4/192; odd rates go to 48 (or 44.1 for the 11.025
+# family); lossy codecs go to 16 bit with dither at their own rate (so MP3 and CD FLAC share a format: gapless);
+# more than 2 channels are downmixed to stereo (multichannel through the jukebox is unproven).
+hr_fmt(){ $FFM -hide_banner -nostdin -i "$1" 2>&1 < /dev/null | $BB awk '/Stream #.*Audio:/ {
+    s = $0; sub(/.*Audio: /, "", s); n = split(s, f, ", "); co = f[1]; sub(/ .*/, "", co); r = 0; ch = 0; sf = ""
+    for (i = 2; i <= n; i++) { if (f[i] ~ /^[0-9]+ Hz$/) r = f[i] + 0
+      else if (f[i] == "mono" || f[i] == "1 channels") ch = 1; else if (f[i] == "stereo" || f[i] == "2 channels") ch = 2
+      else if (f[i] ~ /^[0-9]+ channels$/ || f[i] ~ /^[0-9.]+(\(.*\))?$/ || f[i] ~ /^(quad|hexagonal|octagonal|downmix)/) ch = 9
+      else if (f[i] ~ /^(u8|s16|s32|s64|flt|dbl)p?( |$)/) sf = f[i] }
+    lossy = (co ~ /^(mp3|mp2|mp1|aac|vorbis|opus|wmav|ac3|eac3|dts|cook|ra_|atrac|qdm|amr|gsm|adpcm)/)
+    if (r == 44100 || r == 48000 || r == 88200 || r == 96000 || r == 176400 || r == 192000) t = r
+    else if (r > 192000) t = (r % 44100 == 0) ? 176400 : 192000; else if (r > 0 && r % 11025 == 0) t = 44100; else t = 48000
+    if (lossy) b = 16; else if (sf ~ /\((2[0-4]|1[7-9]) bit\)/) b = 24; else if (sf ~ /^(u8|s16)/) b = 16
+    else if (sf ~ /^s32/ && sf !~ /bit\)/) b = 32; else b = 24
+    c = (ch == 1) ? 1 : 2
+    printf "%d %d %d %d %s %d\n", r, t, b, c, lossy ? "lossy" : "lossless", (ch == c) ? 1 : 0; exit }'; }
 # jukebox (opt-in, 2026-11-30, findings/jukebox.md): audio only, no video. ub820play --jukebox plays the feeder's PCM
 # through libavd's jukebox (as the stock USB player plays WAV). Flag: /tmp or /conf ub820music.jukebox (0 bytes).
 # If it cannot start, or the decoder never takes the audio, the session falls back to the black-video path.
-jb_on(){ [ -f /tmp/ub820music.jukebox ] || [ -f /conf/ub820music.jukebox ]; }
+jb_on(){ [ -f /tmp/ub820music.jukebox ] || [ -f /conf/ub820music.jukebox ] || hr_on; }
 # gen_start G IDX SS: start generation G (feeder | encoder > FIFO in.G; jukebox: feeder > FIFO in.G), detached
 gen_start(){ local G=$1
   echo "$G" > $D/gen; $BB rm -f $D/in.$G; $BB mkfifo $D/in.$G || return 1
-  if [ "$($BB cat $D/mode 2>/dev/null)" = jb ]; then
+  if [ "$($BB cat $D/mode 2>/dev/null)" = jb ] || [ "$($BB cat $D/mode 2>/dev/null)" = jbh ]; then
     $BB setsid $BB sh -c "\"$SELF\" feed $G $2 \"$3\" > $D/in.$G" < /dev/null > /dev/null 2>&1 7>&- &
     echo $! > $D/gpid.$G; return 0; fi
   # the codec is fixed per session (ub820play's --acodec and the bound vcavsrv are set at the session start): follow
@@ -264,11 +298,18 @@ run(){ echo $$ > $D/run.pid; trap 'run_end' EXIT; trap 'exit 143' TERM INT HUP
   while $BB grep -q " $VREAL " /proc/mounts; do $BB umount -l "$VREAL" 2>/dev/null || break; done
   fip_loop & FPID=$!
   if jb_on; then   # jukebox: audio only; rc 3/20-23 = it did not play -> the black-video path below
-    echo jb > $D/mode; $BB rm -f /tmp/ub820music.lpcm.act $D/in.* $D/tl.* $D/gpid.* $D/prog.* $D/play.jb.log $PST; : > $D/dec.log
+    M=jb; JX=""
+    # debug knobs for a CGI/TV-started session: UB820_JB_* lines (e.g. UB820_JB_OUTOPT=1, UB820_JB_RTYPES=0x1d,
+    # UB820_JB_RESTORE16=0, UB820_JB_FS_SETTLE_MS=500) in /tmp/ub820music.env are exported to ub820play
+    [ -r /tmp/ub820music.env ] && { set -a; . /tmp/ub820music.env; set +a; log "session: env from /tmp/ub820music.env"; }
+    # hi-res needs the s24le/s32le muxers (ffmpeg-music built 2026-12-01 or later); else 48 kHz s16
+    if hr_on; then if $FFM -hide_banner -muxers 2>/dev/null | $BB grep -q ' s24le '; then M=jbh; JX=--framed
+      else log "session: hi-res asked, but $FFM has no s24le muxer: 48 kHz jukebox"; fi; fi
+    echo $M > $D/mode; $BB rm -f /tmp/ub820music.lpcm.act $D/in.* $D/tl.* $D/gpid.* $D/prog.* $D/play.jb.log $PST; : > $D/dec.log
     gen_start 1 "$1" "$2"; echo 1 > $D/gen.play
-    log "session: start at queue $1 ${2:+(at $2 s)}, audio PCM 48 kHz (jukebox, no video)"
+    log "session: start at queue $1 ${2:+(at $2 s)}, audio $([ $M = jbh ] && echo 'PCM at each track'"'"'s own rate/depth (jukebox hi-res' || echo 'PCM 48 kHz (jukebox'), no video)"
     echo playing > $D/state
-    $PL --jukebox --ctl $CTL --status $PST $D/in.1 > $D/play.log 2>&1
+    $PL --jukebox $JX --ctl $CTL --status $PST $D/in.1 > $D/play.log 2>&1
     RC=$?; log "session: jukebox player exit $RC"
     case $RC in 3|20|21|22|23) ;; *) return;; esac
     # resume where the jukebox stopped (a failure can also come mid-session: no drain / a write error)
@@ -277,7 +318,21 @@ run(){ echo $$ > $D/run.pid; trap 'run_end' EXIT; trap 'exit 143' TERM INT HUP
     $BB mv -f $D/play.log $D/play.jb.log; gen_kill none; $BB rm -f $D/gen.play
   fi
   echo av > $D/mode
-  AC=1; if lpcm_on && [ -x $BIN/vcavsrv.ll_all ]; then $BB mount --bind $BIN/vcavsrv.ll_all /usr/local/bin/vcavsrv && AC=0x2b; else $BB rm -f /tmp/ub820music.lpcm.act; fi
+  # LPCM: the music session runs on the DIVX route, where mocserver reads the attribute table of type 0x16; untyped
+  # vcavsrv reports under 0x19, so HDMI followed a stale Dolby entry (C:ddg = bitstream) and the decoded LPCM was
+  # silent (findings/flac-lossless.md). Bind a copy with the two AUDIO report sites typed 0x16 (as ub820run.sh does).
+  AC=1; if lpcm_on && [ -x $BIN/vcavsrv.ll_all ]; then VB=$BIN/vcavsrv.ll_all
+    $BB rm -f $D/lpcm.typed
+    if [ "${UBM_LPCM_TYPED:-1}" = 1 ] && mus_typed $VB; then VB=/tmp/vcavsrv.mus; : > $D/lpcm.typed; log "session: LPCM with vcavsrv.ll_all typed 0x16"; fi
+    $BB mount --bind $VB /usr/local/bin/vcavsrv && AC=0x2b
+  else $BB rm -f /tmp/ub820music.lpcm.act
+    # AC-3 (2026-12-03): with the HD route back on, each HD film leaves its own audio type in the 0x16 table (an AAC
+    # film: PCM), and the AC-3 session inherited it (soundbar "PCM", the DSP decoding the AC-3). A typed copy of the
+    # stock vcavsrv reports the stream's own type (AC-3 = Dolby) under 0x16, so the soundbar gets Dolby bitstream.
+    VS=$($BB readlink -f /usr/local/bin/vcavsrv); [ -n "$VS" ] || VS=/usr/local/bin/vcavsrv
+    if [ "${UBM_AC3_TYPED:-1}" = 1 ] && mus_typed "$VS" && $BB mount --bind /tmp/vcavsrv.mus /usr/local/bin/vcavsrv; then
+      log "session: AC-3 with the stock vcavsrv typed 0x16"; fi
+  fi
   [ "$AC" = 0x2b ] && : > /tmp/ub820music.lpcm.act || $BB rm -f /tmp/ub820music.lpcm.act
   $BB rm -f $D/in.* $D/tl.* $D/gpid.* $D/prog.*; : > $D/dec.log; : > $D/enc.log
   gen_start 1 "$1" "$2"; echo 1 > $D/gen.play
@@ -286,7 +341,18 @@ run(){ echo $$ > $D/run.pid; trap 'run_end' EXIT; trap 'exit 143' TERM INT HUP
   UB820_PREREAD=0 UB820_REOPEN_PREREAD=0 UB820_SLOWSECS=99999 UB820_CURFILE= UB820_OSDMSG= \
     $PL --hd --apid 0x1100 --acodec $AC --block 1048576 --ctl $CTL --status $PST $D/in.1 > $D/play.log 2>&1
   RC=$?; log "session: player exit $RC"; }
+# typed copy of a vcavsrv build for the DIVX route: AUDIO report sites 0x5938 / 0x6626 (movne #0x19 -> #0x16),
+# each byte checked before and after (hd-route.md 1.2; ub820run.sh hd_typed does all films this way) -> /tmp/vcavsrv.mus
+mus_typed(){ [ -r "$1" ] || return 1; $BB cp "$1" /tmp/vcavsrv.mus.new 2>/dev/null || return 1
+  for _o in 0x5938 0x6626; do
+    [ "$($BB dd if=/tmp/vcavsrv.mus.new bs=1 skip=$((_o)) count=1 2>/dev/null | $BB hexdump -v -e '1/1 "%02x"')" = 19 ] || { $BB rm -f /tmp/vcavsrv.mus.new; return 1; }
+    printf '\026' | $BB dd of=/tmp/vcavsrv.mus.new bs=1 seek=$((_o)) conv=notrunc 2>/dev/null
+    [ "$($BB dd if=/tmp/vcavsrv.mus.new bs=1 skip=$((_o)) count=1 2>/dev/null | $BB hexdump -v -e '1/1 "%02x"')" = 16 ] || { $BB rm -f /tmp/vcavsrv.mus.new; return 1; }; done
+  $BB chmod 755 /tmp/vcavsrv.mus.new && $BB mv -f /tmp/vcavsrv.mus.new /tmp/vcavsrv.mus; }
 run_end(){ echo 0 > $D/gen; [ -n "${FPID:-}" ] && kill "$FPID" 2>/dev/null; gen_kill none
+  # after a typed LPCM session: the DIVX table back to Dolby, so the next AC-3 session bitstreams as before
+  # (a chosen value, not a read-back of the earlier state: mocserver cannot report stored attributes)
+  [ -f $D/lpcm.typed ] && [ -x $BIN/mocreport ] && $BIN/mocreport 0 0x16 0x23=0 0x2c=2 0x2d=2 0x27=0 > /dev/null 2>&1; $BB rm -f $D/lpcm.typed
   $BB pkill -f "ub820music.sh feed" 2>/dev/null; $BB rm -f $D/in.* $D/run.pid $D/gen.play
   [ -x $BIN/fipset ] && $BIN/fipset restore > /dev/null 2>&1
   VREAL=$($BB readlink -f /usr/local/bin/vcavsrv); $BB grep -q " ${VREAL:-/usr/local/bin/vcavsrv} " /proc/mounts && $BB umount -l "${VREAL:-/usr/local/bin/vcavsrv}" 2>/dev/null
@@ -446,6 +512,7 @@ cgi(){ m=$(qv mu); a=$(qv a | $BB tr -cd 0-9); k=$(qv k | $BB tr -cd 0-9); v=$(q
     next|prev|pause|resume|toggle|stop|shuffle|repeat|rescan) tvctl "$m";;
     jump) tvctl jump "$k";; seek) tvctl seek "$k";; fwd) tvctl seekfwd;; back) tvctl seekback;;
     lpcm) case "$v" in 1) : > /tmp/ub820music.lpcm; : > /conf/ub820music.lpcm;; 0) $BB rm -f /tmp/ub820music.lpcm /conf/ub820music.lpcm;; esac;;
+    hires) case "$v" in 1) : > /tmp/ub820music.hires; : > /conf/ub820music.hires;; 0) $BB rm -f /tmp/ub820music.hires /conf/ub820music.hires;; esac;;
     *) json_hdr; printf '{"err":"unknown"}\n'; exit 0;;
   esac
   json_hdr; printf '{"ok":1}\n'; exit 0; }

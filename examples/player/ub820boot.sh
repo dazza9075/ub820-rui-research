@@ -72,6 +72,13 @@ if [ -x /tmp/wifisteer ] && [ ! -f /conf/ub820.nosteer ]; then
   echo "ub820boot: wifisteer daemon started (region ${WC:-not managed}; log /tmp/wifisteer.log)"
 fi
 
+# Netflix preload off (2026-12-01): netlwatch.sh stops the hidden instant-on Netflix (55-90 MB) after boot and after
+# each power-on, through netlauncher's own suspend-disable. Keep the preload: touch /conf/ub820.netflix_preload
+if [ -x /tmp/netlctl ] && [ -f /tmp/netlwatch.sh ] && [ ! -f /conf/ub820.netflix_preload ]; then
+  $B pgrep -f "netlwatch.sh" >/dev/null || $B setsid $B nohup $B sh /tmp/netlwatch.sh </dev/null >/dev/null 2>&1 &
+  echo "ub820boot: netlwatch started (Netflix preload off)"
+fi
+
 # web remote first: it does not depend on USB or the network being up
 $B pgrep -f "httpd -p 8822" >/dev/null || $B httpd -p 8822 -h /tmp/mediaweb
 echo "ub820boot: web remote :8822 $($B pgrep -f 'httpd -p 8822' >/dev/null && echo up || echo FAILED)"

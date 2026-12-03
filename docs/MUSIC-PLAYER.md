@@ -23,14 +23,27 @@ each with a 25 s test track, the console captured and the mocserver monitor attr
 
 **Design:**
 
-- **Default:** a looped black still plus AC-3 2.0 640k on the HD (DIVX) route. The video plane is never shown: the
+- **Default since 2026-12-03: hi-res PCM** (flag `ub820music.hires`, in `/conf`). Each track is decoded and fed to the
+  libavd **jukebox** (a_type 0x14, the stock WAV path) at its own sample rate and bit depth: 44.1-192 kHz, 16/24-bit,
+  stereo. Nothing is resampled or dithered. Within an album it is gapless. When the rate changes between tracks, the
+  jukebox is re-initialised (`AVD_InitFS`), with about 2 s of silence while HDMI re-locks. Multichannel files are
+  mixed down to stereo for now.
+  - **HDMI follows the rate.** On the DIVX use case, mocserver holds back a stream report's update flags until a report
+    carrying `MOC_VideoFormat` (attr 0x10) arrives. The jukebox's PCM report to type 0x16 therefore also carries 0x10,
+    with the value already stored, so the picture format doesn't change. Before this, AVIOLIB kept its idle `pcm,48`
+    and HDMI ran at 48 kHz whatever the track. TV-verified: `H(MO|pcm,96,2D)` for a 96/24 album, and HDMI going from
+    48 to 44.1 kHz between tracks.
+- **Alternative: Dolby Digital.** A looped black still plus AC-3 2.0 640k on the HD (DIVX) route. The video plane is never shown: the
   admin panel or the home screen stays drawn on top, so the TV UI *is* the now-playing screen.
-- **Lossless option (opt-in, flag `ub820music.lpcm`):** BD LPCM 48 kHz/16-bit, muxed the Blu-ray way. It needs the
-  lossless `vcavsrv` build. **Heard on 2026-12-01: silent.** The decoder takes the stream but nothing is
-  audible on HDMI, so leave it off. The default AC-3 path is verified by ear.
+- **Old lossless option (flag `ub820music.lpcm`, superseded by hi-res):** BD LPCM 48 kHz/16-bit, muxed the Blu-ray
+  way, through the lossless `vcavsrv` build. It was silent because that `vcavsrv` reported under type 0x19, while the
+  DIVX route reads type 0x16, so HDMI followed a stale Dolby entry. A copy typed 0x16 is now bound for it.
+- **The Dolby mode reports its own type too (2026-12-03).** With the HD route back, each HD film leaves its own audio
+  type in the 0x16 table (an AAC film leaves PCM). An AC-3 music session then showed "PCM" on the soundbar. It now
+  binds a 0x16-typed copy of the stock `vcavsrv`, so the soundbar gets Dolby Digital again.
 - **The audio mode is fixed per session.** The track encoder follows the mode the session started in. Toggling LPCM
   mid-session used to make the next track AC-3 into the LPCM decoder, which was silent. Fixed 2026-12-01.
-- Everything is resampled to 48 kHz (BD LPCM has no 44.1 kHz). 24-bit sources are dithered to 16 bit.
+- In the old LPCM option, everything was resampled to 48 kHz (BD LPCM has no 44.1 kHz), and 24-bit sources were dithered to 16 bit.
 - **Gapless by construction:** one continuous PCM stream per session.
 
 ### 1.1 The music ffmpeg
@@ -121,6 +134,7 @@ the music output switch (Dolby Digital or lossless PCM) and the remote-key help.
 
 ## 6. Open
 
-- A listening test of the lossless PCM and jukebox paths on HDMI.
+- Multichannel FLAC (jukebox channel codes untested; stock's `AVD_Play` FLAC path is the alternative).
+- 88.2/176.4/192 kHz files: no test files yet.
 - IR PLAY/PAUSE/STOP keys for music.
 - DLNA/UPnP browsing and playing to network speakers (research).

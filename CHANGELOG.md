@@ -116,3 +116,12 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
 - New [IDEAS.md](docs/IDEAS.md): a list of potential work, including suggestions from a forum discussion (PUO off,
   resume, BD on DVD, TrueHD without a core, fast start / skip First Play, MGVC, region menu, NETFLIX button, DLNA
   client, 3D).
+- **HD route picture fixed.** Films up to 1080p SDR show a picture on the HD (DIVX) route again: the player now
+  reports the film's size to mocserver's DIVX attribute table ([HD-ROUTE-AND-24P.md](docs/HD-ROUTE-AND-24P.md)).
+- **Hi-res music.** FLAC and other music now plays at each track's own rate and depth (44.1-192 kHz, 16/24-bit) through
+  the libavd jukebox, and HDMI follows the rate. A `MOC_VideoFormat` attribute in the report releases mocserver's
+  held-back update. This is the new default. The Dolby Digital mode reports its own type again
+  ([MUSIC-PLAYER.md](docs/MUSIC-PLAYER.md)).
+- **Admin panel: Wi-Fi Region row** (GB/US/DE/JP/Default, applied live when idle), plus the same choice in the web
+  remote's Settings ([ADMIN-PANEL.md](docs/ADMIN-PANEL.md)).
+- [IDEAS.md](docs/IDEAS.md): what the disc-region research found (Panasonic's region service, how it is read at disc start).

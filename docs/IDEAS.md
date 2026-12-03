@@ -26,7 +26,7 @@ patches. Not looked at yet.
 
 | Idea | Notes |
 |---|---|
-| Region menu instead of key combinations *(community)* | **UI.** The stock Setup menu is native and can't be edited, but our own admin panel ([ADMIN-PANEL.md](ADMIN-PANEL.md)) can host a region page and other settings |
+| Region menu instead of key combinations *(community)* | **UI + a small native helper. Researched 2026-12-03:** the community patch unlocks Panasonic's own hidden region service in `apl_mgr`; the remote combo is MENU x3, then the DVD digit, then the BD digit. It writes the region to the drive subsystem with two `ioctl`s on `/dev/dtvrec/rtsc/oda`, and both disc players read it at every disc start. A panel row could show the region (read-only) and send the same two `ioctl`s. Not built: it writes to the drive and needs a disc to verify |
 
 ## Remote and background apps
 
@@ -42,4 +42,4 @@ patches. Not looked at yet.
 | DLNA client *(community: Panasonic's DLNA player won't even play DD+ 640k, not even as bitstream)* | **player.** Browse a DLNA/UPnP server, then stream over HTTP into the same player. Gives DLNA without Panasonic's format limits. Today the player reads NFS/SMB shares directly |
 | USB / network playback without Panasonic's limits *(community)* | Largely covered by our player (DD+, TrueHD/Atmos, DTS-HD MA, HEVC HDR from NAS and USB, [SUPPORTED-FORMATS.md](SUPPORTED-FORMATS.md)). Unlocking Panasonic's own player is not planned |
 | 3D *(community)* | Side-by-side / top-and-bottom files should play now (TV set to 3D by hand). Blu-ray 3D (MVC) is decoded by the hardware for discs, but how the disc player feeds it and signals 3D over HDMI isn't mapped. 4K MV-HEVC is a different codec and not expected to work. Nobody here has a 3D TV to test with |
-| Hi-res FLAC / LPCM music output | In progress ([MUSIC-PLAYER.md](MUSIC-PLAYER.md)) |
+| Hi-res FLAC music output | **Done** 2026-12-03 ([MUSIC-PLAYER.md](MUSIC-PLAYER.md)); multichannel still open |

@@ -34,7 +34,7 @@ mode before PLAY, as the disc player does, so this happens behind the loading sc
 first picture. If the TV has not switched after 7 s, the mode is requested once more (2026-12-01). Seeks and audio
 switches don't cause another black-out.
 
-**Routes (HD route: no picture since a 2026-12-01 regression; workaround `/conf/ub820.no_hdroute`, see
+**Routes (the 2026-12-01 HD-route picture regression was fixed on 2026-12-03, see
 [HD-ROUTE-AND-24P.md](HD-ROUTE-AND-24P.md)):** ≤ 1080p SDR files play on the HD (DIVX) route, which keeps the home screen alive underneath. 4K, HDR,
 hardware DivX/Xvid and films with lossless audio at 24p play on the 4KOTT route.
 
@@ -90,8 +90,8 @@ on or off.
 | AAC-LC (mono, stereo) | copied | copied | ✅ | |
 | HE-AAC, multichannel AAC | → AC-3 | → AC-3 | ✅ | |
 | MP3, MP2 | copied | copied | ✅ | |
-| Dolby Digital Plus (E-AC-3) | copied | copied | ✅  | plays;  DD+ / Atmos is working |
-| LPCM, FLAC, Vorbis, Opus | → AC-3 | → AC-3 | ✅ | works, but lossy: no lossless PCM path for films yet (the music player's opt-in BD LPCM path was silent by ear on 2026-12-01) |
+| Dolby Digital Plus (E-AC-3) | copied | copied | ✅ | plays; DD+ / Atmos is working |
+| LPCM, FLAC, Vorbis, Opus | → AC-3 | → AC-3 | ✅ | works, but lossy: no lossless PCM path for films yet (the music player's old BD LPCM path was silent by ear on 2026-12-01) |
 
 **Audio track switching:** the AUDIO key cycles through the tracks with an on-screen label. It works during
 playback, and the picture comes back in about 3.6 s.
@@ -128,7 +128,7 @@ The **POP-UP MENU** key cycles the subtitles: off → track 1 → track 2 … �
 | NAS over NFS v3, read-only | ✅ | the default since 2026-11-30; several servers and shares |
 | NAS over SMB2/3, read-only (own FUSE client) | ✅ | per server, or as a fallback when NFS fails |
 | DLNA / UPnP servers ("Home Network") | ❌ | not in our player yet: it reads NFS and SMB shares directly. Panasonic's own DLNA player works, with its format limits. A DLNA client of our own is possible (UPnP browsing, then the same HTTP-stream path as any other source); not started |
-| Music files: MP3, FLAC | ✅ | the music player (2026-11-30): albums, artists, queue, shuffle, repeat; gapless; output Dolby Digital 2.0 by default |
+| Music files: MP3, FLAC | ✅ | the music player (2026-11-30): albums, artists, queue, shuffle, repeat; gapless. Since 2026-12-03 the default output is **hi-res PCM at each track's own rate and depth** (44.1-192 kHz, 16/24-bit, stereo), bit-exact to HDMI; tested at 44.1/16, 44.1/24, 48/24 and 96/24. Dolby Digital 2.0 is the alternative |
 | Music files: AAC/M4A, ALAC, Ogg Vorbis, Opus, WAV, AIFF, WMA, MKA, MP2 | 🟡 | indexed, and the music ffmpeg has the decoders; no file of each tested |
 | Photo files | ❌ | not handled; use Panasonic's player |
 | Long films (the old 300-transfer session limit) | ✅ | solved: the limit was unread server events, which the player now drains |

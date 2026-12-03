@@ -88,6 +88,11 @@ same method as above: the view asks the localhost backend, and the backend answe
 - **Backend:** the backend CGI only forwards allowlisted actions to `media.cgi` and `ub820music.sh` (`tv` / `tvctl`
   output). Only numeric index paths and fixed words are passed on, never file names. State changes need POST plus the
   per-device token, as before.
+- **Wi-Fi Region row (2026-12-03):** LEFT/RIGHT choose GB, US, DE, JP or Default. OK saves the choice
+  (`/conf/ub820.wifi_country`) and applies it live, but only when nothing plays; otherwise it applies when playback stops
+  or at the next boot. GB uses the RAM regdb patch, because the driver's own table has no GB. DE and JP drop a link on
+  channels 149-165. The web remote's Settings page has the same choice. TV-verified: GB → US → GB, live in the driver,
+  and the 5 GHz link stayed up.
 - **Timers:** the music pages refresh on a 2 s timer while the library is being built. Timers created from key
   handlers fire; timers created while the view is being built don't (see above).
 - **Pace remote keys sent over the LAN.** Keys sent 0.4 s apart were partly dropped, and an OK landed on the wrong row

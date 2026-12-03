@@ -28,6 +28,7 @@
 # several servers (see nasmount.sh); passwords are never shown. NAS shares are mounted read-only by nasmount.sh:
 # NFS (default) or SMB (smbfs) per server; an NFS share falls back to SMB when the server has an SMB login (2026-11-30).
 #   ?nas=proto&n=N&pr=nfs|smb  switch protocol   ?nas=forget&n=N  drop the SMB login   ?nas=unshare&n=N&i=K  drop share K
+#   POST ?wreg=1 (wc=GB|US|DE|JP|DEF)  Wi-Fi region (2026-12-03): handed to the admin panel CGI's action=wifiregion
 BB=/bin/busybox; BIN=${UB820_BIN:-/tmp}; MNT=/tmp/usbro; ME=/cgi-bin/media
 export LD_LIBRARY_PATH=/usr_root/lib:/lib:/usr/lib:/usr/X11R6/lib:/usr/dtvrec/lib:/usr/local/lib
 Q="$QUERY_STRING"
@@ -361,6 +362,23 @@ esac
 [ "$(num idx)" = 1 ] && { idx_kick -f; back; }
 # music output switch (Settings, Audio): BD LPCM opt-in flags read by ub820music.sh at an album start
 MLP=$(num mlp); case "$MLP" in 1) : > /tmp/ub820music.lpcm; : > /conf/ub820music.lpcm; goset;; 0) $BB rm -f /tmp/ub820music.lpcm /conf/ub820music.lpcm; goset;; esac
+# Wi-Fi region (2026-12-03): one implementation, the admin panel CGI's action=wifiregion (allowlist, the 2-byte
+# /conf/ub820.wifi_country, live apply only while nothing plays). The panel token is read from /conf (root-only) and
+# handed over in a 0600 file, never on a command line. Detached, so this page answers before the change can drop the
+# Wi-Fi link the request came in on.
+if [ "$(num wreg)" = 1 ]; then [ "$REQUEST_METHOD" = POST ] || goset
+  WV=$(printf '&%s' "$($BB head -c "${CONTENT_LENGTH:-0}")" | $BB sed -n 's/.*&wc=\([A-Z]*\).*/\1/p' | $BB head -c 3)
+  ADMC=/conf/admin-www/cgi-bin/admin; WTK=$($BB tr -cd A-Za-z0-9 < /conf/admin.token 2>/dev/null)
+  case "$WV" in GB|US|DE|JP|DEF) ;; *) setmsg "Wi-Fi region: unknown choice, nothing changed."; goset "" 0;; esac
+  if [ ! -r $ADMC ] || [ -z "$WTK" ] || ! $BB grep -q 'act" = "wifiregion' $ADMC; then
+    setmsg "Wi-Fi region: the admin panel CGI with the Wi-Fi switch is not installed; nothing changed."; goset "" 0; fi
+  WF=/tmp/media.wreg.$$; (umask 077; printf 'wc=%s&token=%s' "$WV" "$WTK" > $WF)
+  REQUEST_METHOD=POST CONTENT_LENGTH=$($BB wc -c < $WF) QUERY_STRING=action=wifiregion \
+    $BB setsid $BB sh -c '"$0" sh "$1" < "$2" > /dev/null 2>&1; "$0" rm -f "$2"' $BB $ADMC $WF < /dev/null > /dev/null 2>&1 &
+  [ "$WV" = DEF ] && WV="Default (not managed)"
+  setmsg "Wi-Fi region $WV saved. It is applied now if nothing plays (the Wi-Fi link may drop for a few seconds), otherwise when playback stops."
+  goset "Applying the Wi-Fi region..." 12
+fi
 # a folder opened from a search hit (?d=R.i.j&x=L) must still be the indexed one (checked before any page output)
 if [ -n "$DQ" ] && [ -n "$XQ" ] && resolve "$DQ" && [ "$RK" = d ] && ! idx_ok "$DQ" "$XQ"; then stale_page "$DQ"; fi
 if [ -n "$P" ]; then
@@ -561,6 +579,17 @@ if [ "$PG" = set ]; then
   if [ -f /tmp/ub820music.lpcm ] || [ -f /conf/ub820music.lpcm ]; then
     printf '<p>Music output: <b>lossless PCM</b> (BD LPCM 48 kHz, experimental). From the next album start.</p><a class="b g" href="?mlp=0">Use Dolby Digital</a></div>'
   else printf '<p>Music output: <b>Dolby Digital 640k</b> (works everywhere). Lossless PCM is experimental: it decodes on the player, but nobody has listened yet.</p><a class="b g" href="?mlp=1">Try lossless PCM</a></div>'; fi
+  # Wi-Fi region (2026-12-03): the same file, state and CGI action as the on-TV admin panel row
+  WCS=$($BB head -c 2 /conf/ub820.wifi_country 2>/dev/null | $BB tr -cd A-Z0-9)
+  WCL=$([ -x $BIN/wlpriv ] && $BIN/wlpriv eth1 cmd GET_COUNTRY 2>/dev/null | $BB sed -n 's/.*"\([A-Z0-9][A-Z0-9]\)".*/\1/p' | $BB head -n 1)
+  WJS=$($BB sed -n 1p /tmp/admwifi.state 2>/dev/null | $BB tr -cd 'A-Za-z0-9 '); WJR=${WJS##* }
+  case "${WJS%% *}" in waiting) WJT=" &middot; the last change waits for playback to stop";; start|applying) WJT=" &middot; applying...";;
+    failed) WJT=" &middot; the last change was not applied now ($WJR); it applies at the next boot";; fallback) WJT=" &middot; the GB patch was refused, US is live";;
+    pending) WJT=" &middot; the last change applies at the next boot";; *) WJT="";; esac
+  printf '<div class="card"><h2>Wi-Fi region</h2><p>Saved: <b>%s</b> &middot; live: <b>%s</b>%s</p><form method="post" action="%s?wreg=1">' "${WCS:-Default}" "${WCL:-?}" "$WJT" "$ME"
+  for c in GB US DE JP DEF; do n=$c; [ $c = DEF ] && n=Default; k="b g"; [ "$c" = "${WCS:-DEF}" ] && k=b
+    printf '<button class="%s" type="submit" name="wc" value="%s">%s</button>' "$k" "$c" "$n"; done
+  printf '</form><p class="mut">GB = UK rules (Ofcom), 5 GHz channels 36-140 and 149-165; patched into RAM at every boot. US = the driver&#39;s US table, also 149-165. DE = Panasonic&#39;s boot value (no 149-165). JP is untested. Default = not managed: Panasonic&#39;s DE from the next boot. A change applies at once only while nothing plays (YouTube, Netflix, a disc or a film here); the Wi-Fi link can drop for a few seconds, and DE or JP drop a link that is on channel 149-165.</p></div>'
   printf '<div class="card"><h2>TV remote during playback</h2><p class="mut">OK / PLAY / PAUSE = pause &middot; STOP / RETURN / HOME = stop &middot; LEFT / RIGHT = -/+30 s &middot; SKIP / FF / REW = -/+5 min &middot; AUDIO = next audio track &middot; POP-UP MENU = next subtitle track (off, 1, 2 ...) &middot; PLAYBACK INFO = info panel</p></div>'
   printf '</main></body></html>'; exit 0
 fi

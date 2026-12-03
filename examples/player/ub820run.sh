@@ -742,6 +742,10 @@ if [ "$MODE" = --hd ]; then
   elif hd_typed "${VBIN:-$VREAL}"; then
     echo "ub820run: HD route: vcavsrv.hd = $($BB basename "${VBIN:-$VREAL}") with report type 0x16 (STREAM_DIVX)" >&2
     VBIN=/tmp/vcavsrv.hd; export UB820_VFTYPE=${UB820_VFTYPE:-0x16}
+    # 2026-12-03: the (dec 0, 0x16) table's picture geometry is the idle 576x720 / 0x0 after a reboot, and the DIVX
+    # use case then shows no picture at all (findings/hd-route-2026-12-01). ub820play reports the film's size there
+    # after BindDecoder and puts the idle default back at the end. Verified on the TV: picture back on the HD route.
+    export VMOCDIVXVID=${VMOCDIVXVID:-${W}x${H}}
     # ub820play's teardown "neutral VideoFormat" report goes to type 0x19 only, so the 0x16 table keeps the last HD
     # film's 24p format, and the next HD start re-applied it at vcavsrv's AVD open (seen 2026-11-30: 4K24P before the
     # preset, no settle wait). Neutral placeholder (3 = 1080) under 0x16 first; at the home screen this changes nothing.

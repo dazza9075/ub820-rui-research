@@ -50,7 +50,7 @@ these files. Sources are in [`examples/player/`](examples/player/).
 | Area | What works |
 |---|---|
 | Video | H.264 and HEVC up to 4K HDR10 (up to 94 Mbps tested), MPEG-1/2, and DivX/Xvid in hardware. Older codecs are transcoded to MPEG-2 on the fly. |
-| Routes | ≤ 1080p SDR plays on the HD (DIVX) route and keeps the home screen alive; 4K, HDR and lossless 24p films use the 4KOTT route. **2026-12-01: the HD route shows no picture (regression). Use the `/conf/ub820.no_hdroute` flag for now, see [HD-ROUTE-AND-24P.md](docs/HD-ROUTE-AND-24P.md).** |
+| Routes | ≤ 1080p SDR plays on the HD (DIVX) route and keeps the home screen alive; 4K, HDR and lossless 24p films use the 4KOTT route. The 2026-12-01 HD-route picture regression was fixed on 2026-12-03 ([HD-ROUTE-AND-24P.md](docs/HD-ROUTE-AND-24P.md)). |
 | Output | 24p films go out at 2160p24 with one picture per frame. The HDMI mode is set before PLAY, behind the loading screen, as the disc player does it. |
 | Audio | Lossless TrueHD/Atmos, DTS-HD MA and DTS:X bitstream, automatic when the Setup says Bitstream. Otherwise the original track or Dolby Digital 5.1. In-film audio switching. |
 | Subtitles | Text and bitmap (PGS/DVD), embedded or sidecar. Switched with POP-UP MENU, with a delay nudge. |
