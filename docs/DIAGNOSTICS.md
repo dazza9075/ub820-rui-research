@@ -14,6 +14,13 @@ bundle was loaded, and the tools used to find out. PC-side tools: [`examples/dia
     3.0, smbfs 2.0, the music index and cover thumbnails about 5.5, and the rest.
 - **The Netflix app is preloaded** by the app manager about 2 minutes after boot, as a low-priority background
   process holding 55-74 MB RSS [M].
+  - **Turned off (2026-12-01).** `netlauncher` accepts a "suspend disable" message (func 0x2214) from the app manager.
+    `examples/player/netlctl.c` sends that same message through libev, and the hidden Netflix exits; nothing is
+    written to settings. It only acts when Netflix runs **hidden**, i.e. `/tmp/netl_nf_hidden` is newer than
+    `/tmp/netl_nf_running`, so a Netflix you are watching is never touched. `netlwatch.sh` (started by `ub820boot.sh`)
+    repeats it after boot and after each power-on, because the app manager re-enables the preload then.
+  - Result: about +73 MB available at idle [M]. The NETFLIX button still works; Netflix just cold-starts.
+  - Keep the preload: `touch /conf/ub820.netflix_preload`.
 - **Fix: link, don't copy.** `ub820boot.sh` now symlinks `/tmp/X` to the bundle in `/work` (jffs2) after an md5 check.
   Code run from flash is page cache, which the kernel can drop when an app needs memory.
   - /tmp went from 47 MB to 24.6 MB, with 309 MB MemAvailable at idle [M].

@@ -32,7 +32,7 @@ patches. Not looked at yet.
 
 | Idea | Notes |
 |---|---|
-| Netflix background preload off | **Done** 2026-12-01 on the test player (a small tool sends the app manager's own "suspend disable" message; nothing is written to settings). Write-up to follow. Other apps preloading: not checked *(community)* |
+| Netflix background preload off | **Done** 2026-12-01 on the test player (a small tool sends the app manager's own "suspend disable" message; nothing is written to settings). See [DIAGNOSTICS.md](DIAGNOSTICS.md) §1. Other apps preloading: not checked *(community)* |
 | Disable or remap the NETFLIX button *(community)* | The 424/824 remote's button is easy to hit. The remote input path is known; the button's handling is not mapped yet |
 
 ## Our media player

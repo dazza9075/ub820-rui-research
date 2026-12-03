@@ -108,21 +108,35 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
 
 ## 2026-12-03
 
-- [SUPPORTED-FORMATS.md](docs/SUPPORTED-FORMATS.md): the DLNA row no longer reads as a recommendation of
-  Panasonic's player. Our player reads NFS/SMB shares directly, and a DLNA client of our own is possible but not
-  started. New 3D section: side-by-side/top-and-bottom files should play as ordinary video; Blu-ray 3D (MVC) is
-  decoded by the hardware for discs but is not reached from our player yet; 4K MV-HEVC is not expected. All untested
-  (no 3D TV).
-- New [IDEAS.md](docs/IDEAS.md): a list of potential work, including suggestions from a forum discussion (PUO off,
-  resume, BD on DVD, TrueHD without a core, fast start / skip First Play, MGVC, region menu, NETFLIX button, DLNA
-  client, 3D).
-- **HD route picture fixed.** Films up to 1080p SDR show a picture on the HD (DIVX) route again: the player now
-  reports the film's size to mocserver's DIVX attribute table ([HD-ROUTE-AND-24P.md](docs/HD-ROUTE-AND-24P.md)).
-- **Hi-res music.** FLAC and other music now plays at each track's own rate and depth (44.1-192 kHz, 16/24-bit) through
-  the libavd jukebox, and HDMI follows the rate. A `MOC_VideoFormat` attribute in the report releases mocserver's
-  held-back update. This is the new default. The Dolby Digital mode reports its own type again
+**On the player:**
+
+- **HD route picture fixed.** Films up to 1080p SDR play on the HD (DIVX) route again, with picture, sound and the
+  right shape (16:9, wide-screen and 4:3 checked on the TV). The cause: mocserver's DIVX attribute table had a picture
+  size of 0x0 after a reboot, and nothing of ours filled it in. The player now reports each film's size there
+  ([HD-ROUTE-AND-24P.md](docs/HD-ROUTE-AND-24P.md)). The `no_hdroute` workaround is no longer needed.
+- **Hi-res music is the default.** FLAC and other music goes out bit-exact at each track's own sample rate and bit depth
+  (44.1-192 kHz, 16/24-bit, stereo), through the libavd jukebox, the stock WAV path. HDMI follows the rate: a
+  `MOC_VideoFormat` attribute in the report releases an update that mocserver otherwise holds back. Before this, HDMI
+  stayed at 48 kHz. Gapless within an album; about 2 s of silence when the rate changes between tracks
   ([MUSIC-PLAYER.md](docs/MUSIC-PLAYER.md)).
-- **Admin panel: Wi-Fi Region row** (GB/US/DE/JP/Default, applied live when idle), plus the same choice in the web
-  remote's Settings ([ADMIN-PANEL.md](docs/ADMIN-PANEL.md)).
-- [IDEAS.md](docs/IDEAS.md): what the disc-region research found (Panasonic's region service, how it is read at disc start).
-- **Admin panel: Disc Region row** (read-only: the drive's DVD/BD region, as the disc players read it; `ub820region.c`).
+- **The Dolby Digital music mode shows Dolby again.** It now reports its own audio type instead of inheriting the last
+  film's.
+- **Admin panel:**
+  - a **Wi-Fi Region** row (GB/US/DE/JP/Default). It is applied live when nothing plays. The web remote's Settings
+    page has the same choice.
+  - a read-only **Disc Region** row (for example "DVD 2   BD B"), read the same way the disc players read it.
+  - See [ADMIN-PANEL.md](docs/ADMIN-PANEL.md).
+
+**In the docs:**
+
+- New [IDEAS.md](docs/IDEAS.md): a list of potential work, including suggestions from a forum discussion. They cover
+  PUO off, resume, BD on DVD, TrueHD without a core, fast start / skip First Play, MGVC, a region menu, the NETFLIX
+  button, a DLNA client and 3D. It also records what the disc-region research found: the remote combo unlocks
+  Panasonic's own region service, and both disc players read the region at every disc start.
+- [SUPPORTED-FORMATS.md](docs/SUPPORTED-FORMATS.md):
+  - Dolby Digital Plus (E-AC-3) is now marked working: DD+ and Atmos are confirmed on the soundbar.
+  - the DLNA row is clearer: our player reads NFS/SMB shares directly, and a DLNA client of our own is possible.
+  - new 3D section (untested, no 3D TV): side-by-side/top-and-bottom files should play; Blu-ray 3D (MVC) is not
+    reached from our player yet; 4K MV-HEVC is not expected.
+- The Netflix background-preload switch-off from 2026-12-01 is now written up ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md) §1;
+  `netlctl.c`, `netlwatch.sh`).

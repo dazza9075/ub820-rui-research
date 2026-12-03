@@ -41,7 +41,7 @@ vendor AV/graphics stack:
 Open question on the decoded-frame format: **[`docs/decoded-frame-format-open-question.md`](docs/decoded-frame-format-open-question.md)**.
 Example tooling (no keys/binaries): **[`examples/native/`](examples/native/)**.
 
-## Native media player (status 2026-12-01)
+## Native media player (status 2026-12-03)
 
 A media player of our own runs on the unit. It streams files with an on-device ffmpeg and feeds MPEG-TS to Panasonic's
 own hardware decoder through `vcavsrv`, so 4K HDR plays with no transcoding. Panasonic's own player can't play many of
@@ -56,7 +56,7 @@ these files. Sources are in [`examples/player/`](examples/player/).
 | Subtitles | Text and bitmap (PGS/DVD), embedded or sidecar. Switched with POP-UP MENU, with a delay nudge. |
 | Control | TV remote (via hardware breakpoints in the key router), a LAN web remote, seek, pause, resume points, next episode, and front-panel time. |
 | Sources | USB, and a NAS over NFS (default) or SMB, with a 96 MB RAM read-ahead buffer and Wi-Fi steering to 5 GHz. |
-| Music | Album grid, artists, now playing, queue, shuffle and repeat, on the TV and the web; gapless. |
+| Music | Album grid, artists, now playing, queue, shuffle and repeat, on the TV and the web; gapless. Hi-res by default: FLAC and other files go out bit-exact at their own rate and depth (44.1-192 kHz, 16/24-bit), and HDMI follows the rate. |
 | TV front end | A home-screen "Media" tile and an admin-panel chooser for Video Player and Music Player. |
 
 The full format list is in [SUPPORTED-FORMATS.md](docs/SUPPORTED-FORMATS.md). For open items, see the "Open" sections
