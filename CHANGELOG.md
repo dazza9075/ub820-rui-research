@@ -105,3 +105,11 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
   - The LPCM option is silent by ear: leave it off.
   - The track encoder now follows the session's audio mode, which fixes silence after a mid-session LPCM toggle
     ([MUSIC-PLAYER.md](docs/MUSIC-PLAYER.md)).
+
+## 2026-12-03
+
+- [SUPPORTED-FORMATS.md](docs/SUPPORTED-FORMATS.md): the DLNA row no longer reads as a recommendation of
+  Panasonic's player. Our player reads NFS/SMB shares directly, and a DLNA client of our own is possible but not
+  started. New 3D section: side-by-side/top-and-bottom files should play as ordinary video; Blu-ray 3D (MVC) is
+  decoded by the hardware for discs but is not reached from our player yet; 4K MV-HEVC is not expected. All untested
+  (no 3D TV).

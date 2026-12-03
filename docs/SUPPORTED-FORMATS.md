@@ -1,4 +1,4 @@
-# Native media player: supported formats (updated 2026-12-01)
+# Native media player: supported formats (updated 2026-12-03)
 
 Quick reference for the native player on a DP-UB820. The player is ffmpeg on the device, feeding Panasonic's own
 hardware decoder through vcavsrv. Every row was tested on one unit, connected over HDMI to a 4K TV and a soundbar,
@@ -47,6 +47,16 @@ hardware DivX/Xvid and films with lossless audio at 24p play on the 4KOTT route.
 | HDR10+ | 🟡 | plays as HDR10; whether the dynamic metadata reaches the TV is unknown |
 | HLG | 🟡 | untested |
 | Dolby Vision (in files) | 🟡 | untested; at best expect the HDR10 base layer |
+
+## 3D
+
+Untested: no 3D TV or 3D files here.
+
+| Format | Status | Notes |
+|---|---|---|
+| Side-by-side / top-and-bottom 3D files (half or full) | 🟡 | to the player these are ordinary 2D video, so they should play now; the TV is switched to the matching 3D mode by hand. The player does not yet tell the TV the frame is 3D |
+| Blu-ray 3D (H.264 MVC, frame packing, 1080p) | 🟡 | the player supports 3D Blu-ray discs, so the hardware decodes MVC and outputs frame packing. Not reached from our player yet: how the disc player feeds MVC and signals 3D over HDMI has not been looked at |
+| 4K 3D (MV-HEVC) | ❌ | a different codec from MVC; nothing found so far suggests the decoder supports it, and few TVs accept a 4K 3D signal |
 
 ## Video codecs
 
@@ -117,7 +127,7 @@ The **POP-UP MENU** key cycles the subtitles: off → track 1 → track 2 … �
 | USB stick (FAT32), mounted read-only | ✅ | |
 | NAS over NFS v3, read-only | ✅ | the default since 2026-11-30; several servers and shares |
 | NAS over SMB2/3, read-only (own FUSE client) | ✅ | per server, or as a fallback when NFS fails |
-| DLNA server ("Home Network") | ❌ | use Panasonic's own player for DLNA |
+| DLNA / UPnP servers ("Home Network") | ❌ | not in our player yet: it reads NFS and SMB shares directly. Panasonic's own DLNA player works, with its format limits. A DLNA client of our own is possible (UPnP browsing, then the same HTTP-stream path as any other source); not started |
 | Music files: MP3, FLAC | ✅ | the music player (2026-11-30): albums, artists, queue, shuffle, repeat; gapless; output Dolby Digital 2.0 by default |
 | Music files: AAC/M4A, ALAC, Ogg Vorbis, Opus, WAV, AIFF, WMA, MKA, MP2 | 🟡 | indexed, and the music ffmpeg has the decoders; no file of each tested |
 | Photo files | ❌ | not handled; use Panasonic's player |
