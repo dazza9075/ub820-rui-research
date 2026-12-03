@@ -15,7 +15,7 @@ automatic, and the subtitle key is POP-UP MENU. The older shots don't show those
 |---|---|
 | ![Home screen with the Media tile](screenshots/tv-02-home-media-tile.png) **Home screen:** the "Media" tile replaces Home Network | ![Media Library](screenshots/tv-03-media-library.png) **Media Library:** Continue watching, search, USB + NAS shares |
 | ![Resume choice](screenshots/tv-04-resume-choice.png) **Resume choice:** UP = Resume, DOWN = Start from the beginning | ![Browsing Movies](screenshots/tv-05-browse-movies.png) **Browsing a NAS share:** LEFT/RIGHT jumps by letter |
-| ![Search keyboard](screenshots/tv-06-search-keyboard.png) **On-screen search:** files and folders on USB and every share | ![Admin menu](screenshots/tv-08-admin-menu.png) **System Administration menu:** remote key combo |
+| ![Search keyboard](screenshots/tv-06-search-keyboard.png) **On-screen search:** files and folders on USB and every share | ![Admin menu](screenshots/tv-08-admin-menu.png) **System Administration menu:** opened with a remote key combo; now includes Wi-Fi Region and a read-only Disc Region row (IP blacked out) |
 | ![PLAYBACK INFO panel](screenshots/tv-10-playback-info-panel.png) **PLAYBACK INFO panel:** video, audio track and what goes to HDMI, output mode, subtitles, position | ![Music albums](screenshots/tv-11-music-albums.png) **Music (2026-11-30):** album-art grid, 5 x 2 covers from the NAS Music share |
 | ![Music album](screenshots/tv-12-music-album.png) **Music album page:** Play, Shuffle, the tracks | ![Music now playing](screenshots/tv-13-music-now-playing.png) **Music now playing:** cover, progress, next up, controls (paused here) |
 | ![Music queue](screenshots/tv-14-music-queue.png) **Music queue:** OK plays that track | |
