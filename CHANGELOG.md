@@ -125,3 +125,4 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
 - **Admin panel: Wi-Fi Region row** (GB/US/DE/JP/Default, applied live when idle), plus the same choice in the web
   remote's Settings ([ADMIN-PANEL.md](docs/ADMIN-PANEL.md)).
 - [IDEAS.md](docs/IDEAS.md): what the disc-region research found (Panasonic's region service, how it is read at disc start).
+- **Admin panel: Disc Region row** (read-only: the drive's DVD/BD region, as the disc players read it; `ub820region.c`).

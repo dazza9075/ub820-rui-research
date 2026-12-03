@@ -93,6 +93,11 @@ same method as above: the view asks the localhost backend, and the backend answe
   or at the next boot. GB uses the RAM regdb patch, because the driver's own table has no GB. DE and JP drop a link on
   channels 149-165. The web remote's Settings page has the same choice. TV-verified: GB → US → GB, live in the driver,
   and the 5 GHz link stayed up.
+- **Disc Region row (2026-12-03, read-only):** shows the drive's DVD and BD region, for example "DVD 2   BD B".
+  `examples/player/ub820region.c` makes the same read the disc players make at every disc start: `ioctl` 0x4008d102
+  sub 3 on `/dev/dtvrec/rtsc/oda`. The reply is 36 words, so it needs a large buffer. It works with the tray empty. The
+  backend skips the read while a disc plays and shows the last value instead. To change the region, use the remote:
+  MENU x3, then the DVD digit, then the BD digit. The panel has no write path. TV-verified.
 - **Timers:** the music pages refresh on a 2 s timer while the library is being built. Timers created from key
   handlers fire; timers created while the view is being built don't (see above).
 - **Pace remote keys sent over the LAN.** Keys sent 0.4 s apart were partly dropped, and an OK landed on the wrong row
