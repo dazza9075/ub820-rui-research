@@ -86,6 +86,7 @@ of each doc; ideas not yet started are in [IDEAS.md](docs/IDEAS.md).
 | [SUPPORTED-FORMATS.md](docs/SUPPORTED-FORMATS.md) | supported formats at a glance |
 | [SCREENSHOTS.md](docs/SCREENSHOTS.md) | TV and web remote screenshots |
 | [IDEAS.md](docs/IDEAS.md) | potential work, including community suggestions |
+| [FIRMWARE-MAP.md](docs/FIRMWARE-MAP.md) | 2026-12-04: what a full custom firmware would have to keep; the secure world; boot order |
 | [CHANGELOG.md](CHANGELOG.md) | what changed, by date |
 
 ## Repo layout

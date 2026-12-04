@@ -157,3 +157,6 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
     secure video, not that the TEE is off. Streaming apps were not measured.
   - Most disc and DRM key handling is in Panasonic's closed kernel drivers and a hardware security engine, not in
     the secure world. OP-TEE is only proven in use for Widevine and one boot-time setup call.
+- **Firmware map** ([FIRMWARE-MAP.md](docs/FIRMWARE-MAP.md)): all 488 programs and libraries in stock 1.82, sorted into
+  keep / replaceable / unknown. About three quarters could in principle be replaced, but a full custom firmware would
+  have to keep Panasonic's kernel, and the kept parts expect Panasonic's own app manager and UI protocols.
