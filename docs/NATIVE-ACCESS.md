@@ -62,8 +62,9 @@ Don't reimplement vendor logic — **call the device's own libraries**:
 Vendor libs are either **thin RPC wrappers** to running daemons (via an RPC/event lib) or **in‑process
 shims** that talk to kernel bridge nodes under `/dev/iosc/*`. Key access facts on a rooted unit:
 `/dev/dtvrec/ucd`, `/dev/dtv/avout*`, `/dev/exmem` and `/dev/hantrodec` are **non‑exclusive and world‑
-readable/writable**, and the **secure world is disabled** (`optee=0`) — there is **no hardware‑secured
-video memory**. So ownership of the AV pipeline is enforced only by userspace convention, not the kernel.
+readable/writable**, and the USB and disc frame buffers we tested are **not in secured memory**. (We used to
+read `optee=0` as "secure world disabled". It is the bootloader's OP-TEE load result: 0 = loaded OK. OP-TEE is
+running; these playback paths just don't use secure video. Streaming apps were not measured.) So ownership of the AV pipeline is enforced only by userspace convention, not the kernel.
 
 ## 3. Display architecture (what actually reaches the screen)
 
@@ -134,7 +135,7 @@ engine + trusted‑task cluster for AACS discs (content protection is on the **k
 (HDCP)** — **not** on the frame buffers in RAM).
 
 Two walls, both **format**, not access (decoded frames — including from AACS discs — sit in normal readable
-DRAM because `optee=0`):
+DRAM, because these playback paths don't use secure video memory):
 1. **DTRC** = Panasonic/Socionext name for Hantro G2 **Reference‑Frame Compression** — proprietary and
    undocumented; the mainline kernel never software‑decompresses it.
 2. The **VOC post‑processor output** is a `P010`‑sized (3840×2208, 10‑bit, 4:2:0 semi‑planar) buffer but

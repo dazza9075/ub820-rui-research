@@ -3,8 +3,8 @@
 **Platform:** Panasonic DP‑UB820 4K UHD Blu‑ray player. SoC is a Socionext/Panasonic UniPhier‑class part
 (model string `A8641`/`A8640`), aarch64 kernel 4.4.x, armhf userspace, glibc 2.20. Video decode HW =
 **VeriSilicon/Google Hantro G2** VPU exposed at `/dev/hantrodec` (major 235, world rw). Device is rooted;
-the secure world is **disabled at boot** (`optee=0`), so there is **no hardware‑secured video memory** —
-every frame/plane buffer is mappable from normal DRAM via `/dev/exmem` / `/dev/mem`.
+OP-TEE is running, but the disc and file playback paths we tested **don't place video in secured memory** —
+every frame/plane buffer we tested is mappable from normal DRAM via `/dev/exmem` / `/dev/mem`.
 
 We can already read the **OSD/graphics plane** perfectly (linear ARGB8888 — we reconstruct the UI,
 menus, and playback overlays pixel‑exact from RAM). The thing we **cannot** render is a **decoded video
@@ -98,7 +98,7 @@ dump it live; we just need to un‑swizzle it to RGB.
 
 ## Context / why this is only a curiosity, not a blocker
 
-Reaching the data is **not** the problem — `optee=0` means nothing is secured in memory; we dump decoded
+Reaching the data is **not** the problem — these playback paths don't use secured memory; we dump decoded
 frames (including from AACS discs) from normal DRAM. The only locks are **proprietary formats** (DTRC
 compression, VOC tiling) and the **output link** (HDCP). For building our *own* native player on this box
 we write frames to the plane in a standard format we choose, so none of this is on the critical path —

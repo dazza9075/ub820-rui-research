@@ -149,3 +149,11 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
   - Each module ends in a partial block with a CFB-style tail. The old `openssl -nopad` one-liner dropped it, so
     decrypted modules were a few bytes short. `scripts/decrypt-rui.sh` now uses the new `scripts/ruicrypt.py`,
     which handles the tail and can re-encrypt.
+- **The secure world is on, not off** ([NATIVE-ACCESS.md](docs/NATIVE-ACCESS.md),
+  [CRYPTO.md](docs/CRYPTO.md)):
+  - We used to read the boot parameter `optee=0` as "secure world disabled". It is actually the bootloader reporting
+    that OP-TEE loaded successfully (0 = OK), and the player's TEE devices are present. The finding that decoded
+    USB and disc frames sit in readable memory still stands; the reason is that those playback paths don't use
+    secure video, not that the TEE is off. Streaming apps were not measured.
+  - Most disc and DRM key handling is in Panasonic's closed kernel drivers and a hardware security engine, not in
+    the secure world. OP-TEE is only proven in use for Widevine and one boot-time setup call.

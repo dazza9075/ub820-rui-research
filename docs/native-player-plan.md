@@ -18,8 +18,8 @@ audio ──(demux)──► AC3/DTS/TrueHD/PCM ──► decode/passthrough ─
 ```
 
 HW video codecs: **H264 / HEVC / VP9 / MPEG‑2** (no AV1). Audio: AC3/EAC3/AAC native; DTS/TrueHD are
-disc‑only in the stock path (would need the libavio CT_DTS producer — separate effort). optee=0 ⇒ clear
-content is unprotected in memory.
+disc‑only in the stock path (would need the libavio CT_DTS producer — separate effort). Clear content is
+unprotected in memory (measured; the secure world is running, but these paths don't use secure video).
 
 ## Three routes (easiest → most control)
 

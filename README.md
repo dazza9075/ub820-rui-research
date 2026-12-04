@@ -34,7 +34,8 @@ vendor AV/graphics stack:
   screenshots of the live UI / menus / playback overlays — the compositor's client path is off-screen,
   so direct plane VRAM access is the way.
 - **Video pipeline mapped** (Hantro G2 → DTRC refs → VPE → VOC → HDMI). Decoded frames (incl. AACS) sit
-  in normal readable RAM (`optee=0`) — reading others' frames is blocked only by **proprietary formats**
+  in normal readable RAM (measured for USB files and AACS discs; those paths don't turn on secure video, though
+  OP-TEE itself is running) — reading others' frames is blocked only by **proprietary formats**
   (Hantro RFC "DTRC" compression + a non-standard VOC output tiling), not by access.
 
 → Full write-up, structures and how-to: **[`docs/NATIVE-ACCESS.md`](docs/NATIVE-ACCESS.md)**.

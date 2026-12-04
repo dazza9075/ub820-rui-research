@@ -40,8 +40,11 @@ for the stock engine.
 
 - There's a second, unrelated crypto subsystem for auth/config params: `EVP_BytesToKey`
   (password-derived, CBC) with constant passphrases. Different code path, not the module key.
-- The DRM keys (PlayReady/Widevine/AACS) live in the TrustZone secure world and are **not**
-  reachable from normal-world root. Out of scope.
+- The DRM keys (PlayReady/Widevine/AACS) are out of scope. Correction (2026-12-04): we used to say they live in the
+  TrustZone secure world. Mapping the firmware showed most disc and DRM key handling (AACS/AACS2, BD+, CSS, the
+  Widevine keybox, PlayReady's model key, HDCP session keys) is driver code in Panasonic's closed kernel driving a
+  hardware security engine (HSC). OP-TEE is used only for Widevine and a boot-time setup call. Where the HSC keeps
+  its root keys is not known, and we don't go looking.
 
 ## Static key derivation (alternative to runtime capture)
 
