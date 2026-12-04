@@ -140,3 +140,12 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
     reached from our player yet; 4K MV-HEVC is not expected.
 - The Netflix background-preload switch-off from 2026-12-01 is now written up ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md) §1;
   `netlctl.c`, `netlwatch.sh`).
+
+## 2026-12-04
+
+- **RUI crypto corrections** ([CRYPTO.md](docs/CRYPTO.md)):
+  - All nine key-table slots are real keys. The slot this page called a dud is used by `libjs2.js`, which decrypts
+    and re-encrypts byte-identically with it.
+  - Each module ends in a partial block with a CFB-style tail. The old `openssl -nopad` one-liner dropped it, so
+    decrypted modules were a few bytes short. `scripts/decrypt-rui.sh` now uses the new `scripts/ruicrypt.py`,
+    which handles the tail and can re-encrypt.

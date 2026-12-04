@@ -27,8 +27,14 @@ use (keys are only used at factory cache-build). Two ways to force it on your ow
 
 ## Decrypt
 
-`openssl enc -d -aes-128-cbc -K <keyhex> -iv 00000000000000000000000000000000 -nopad -in <file.js>`
+`scripts/decrypt-rui.sh <file.js> <keyhex>` (or `python3 scripts/ruicrypt.py dec|enc <keyhex> <in> <out>`).
 Try each captured key against each file; the one that yields clean JS is the match.
+
+The cipher is AES-128-CBC with a zero IV over the full 16-byte blocks. The last partial block (< 16 bytes) is a
+CFB-style tail: it is XORed with AES-ECB(key, the last full ciphertext block). A plain
+`openssl enc -d -aes-128-cbc -nopad` only handles the full blocks, so it silently drops each module's last few bytes.
+`ruicrypt.py` handles the tail, and decrypt then re-encrypt is byte-identical, so edited modules can be re-encrypted
+for the stock engine.
 
 ## Notes
 
@@ -51,8 +57,9 @@ key      = KEY_TABLE[index]     # 16 bytes; AES-128-CBC, IV=0 (+ CFB tail, see a
 `KEY_TABLE` is 9 × 16 bytes of `.rodata` in the engine binary (`AjaxCeplay`), located via the three
 functions that implement this: one does `strrchr(path,'/')` → basename, calls the SHA1 helper, and
 indexes the table; another feeds the result to an `EVP_*` AES decrypt with a zero IV. (Extract the table
-from **your own** device's binary — it is key material and is not included here.) One table slot is a
-non-key dud, so a filename that hashes to it won't decrypt.
+from **your own** device's binary — it is key material and is not included here.) All nine slots are real keys.
+(An earlier version of this page called the last slot a dud; that was wrong. `libjs2.js` hashes to it, and it
+decrypts and re-encrypts byte-identically with that slot's key. Corrected 2026-12-04.)
 
 Practical upshot: on hardware you own you can recover the whole key set from the binary without any
 runtime hooking, and — because the key depends only on the name — you can encrypt a **new** `.js` such
