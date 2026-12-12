@@ -169,3 +169,7 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
   OPTION, not MENU as we first wrote. The drive can't report its region while the player is in standby.
 - `ub820region -r` prints the drive's whole reply, to compare before and after a change. Only the region value
   changed; no change counter is visible.
+- **Change the disc region from the admin panel** ([ADMIN-PANEL.md](docs/ADMIN-PANEL.md)): on the Disc Region row,
+  LEFT/RIGHT pick an area (for example "DVD 1 / BD A: USA, Canada"), OK twice changes it, and the player restarts.
+  It sends exactly what the remote combo sends, and refuses while a disc is playing. `ub820region set` does the same
+  from a shell, with a dry run by default.

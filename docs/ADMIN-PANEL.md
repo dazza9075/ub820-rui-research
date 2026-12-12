@@ -96,8 +96,14 @@ same method as above: the view asks the localhost backend, and the backend answe
 - **Disc Region row (2026-12-03, read-only):** shows the drive's DVD and BD region, for example "DVD 2   BD B".
   `examples/player/ub820region.c` makes the same read the disc players make at every disc start: `ioctl` 0x4008d102
   sub 3 on `/dev/dtvrec/rtsc/oda`. The reply is 36 words, so it needs a large buffer. It works with the tray empty, but not while the player is in standby. The
-  backend skips the read while a disc plays and shows the last value instead. To change the region, use the remote:
-  OPTION x3, then the DVD digit, then the BD digit. The panel has no write path. TV-verified.
+  backend skips the read while a disc plays and shows the last value instead. The remote combo also works: OPTION x3,
+  then the DVD digit, then the BD digit (TV-verified 2026-12-12).
+- **Disc Region change (2026-12-12):** on the same row, LEFT/RIGHT choose a preset: the DVD/BD pair of a real-world
+  area (1/A USA and Canada, 2/B UK and Europe, 2/A Japan, 3/A SE Asia, 4/A Latin America, 4/B Australia, 5/B Africa,
+  5/C Russia and India, 6/C China). The first OK arms it, the second sends it. The backend runs `ub820region set`,
+  which sends exactly the two `ioctl`s the remote combo sends (0x4008d131 sub 19 `{dvd, 9+bd}`, then sub 20
+  `{2, dvd}`), reads the region back, and restarts the player as the combo does. It refuses while a disc or our
+  player is playing, in standby, or when nothing would change. Only one change per panel session.
 - **Timers:** the music pages refresh on a 2 s timer while the library is being built. Timers created from key
   handlers fire; timers created while the view is being built don't (see above).
 - **Pace remote keys sent over the LAN.** Keys sent 0.4 s apart were partly dropped, and an OK landed on the wrong row
