@@ -177,3 +177,10 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
   every Blu-ray sees (A, B or C) without touching the drive, so it can be switched freely. Tested with a Region B disc
   that showed only a black screen before. "All regions at once" doesn't work, because discs check for one exact value
   (`scripts/mobjdump.py` shows a disc's region check). An automatic mode that reads the disc's own check is next.
+- **Automatic Blu-ray region** ([ADMIN-PANEL.md](docs/ADMIN-PANEL.md)): the Blu-ray row gains **Auto**. Each disc's own
+  region check is run once each as A, B and C, and the disc gets the region that passes. Tested with a Region A and a
+  Region B disc on a drive set to A; both play, swaps included, and the drive is never written
+  (`examples/player/bdauto.c`).
+- **DVD region research:** the region is kept by the player's kernel in a small protected record with no change
+  counter, so changes appear unlimited; the community combo also overwrites the stored factory default. Whether the
+  drive itself refuses wrong-region copy-protected DVDs is still to be tested with a Region 1 disc.

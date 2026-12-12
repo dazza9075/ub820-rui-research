@@ -113,7 +113,7 @@ The panel's view script and its backend CGI are not in this repo, because the CG
 
 ## Blu-ray Region override (2026-12-12)
 
-A row under Disc Region: **Blu-ray Region  < Drive | A | B | C >**. LEFT/RIGHT choose, OK applies. With A, B or C, every
+A row under Disc Region: **Blu-ray Region  < Drive | A | B | C | Auto >**. LEFT/RIGHT choose, OK applies. With A, B or C, every
 Blu-ray is told that region, whatever the drive is set to. **Nothing is written to the drive**, so there is no change
 limit, and choosing Drive turns it off. DVDs are not affected (copy-protected DVDs are locked by the drive itself).
 
@@ -126,3 +126,20 @@ Why not "all regions at once": the discs check for one exact value. One test dis
 (`scripts/mobjdump.py` disassembles a disc's `BDMV/MovieObject.bdmv`) reads: if region = A, stop; if region = B,
 play; if region = C, stop. A disc that stops on a wrong region shows a black screen; others show their own warning.
 TV-tested: a Region B disc that stopped on a black screen plays with the panel set to B, the drive still on A.
+
+### Auto (2026-12-12)
+
+**Auto** gives each Blu-ray the region it asks for. When the disc player asks for the region, the AUTO code
+(`examples/player/bdauto.c`) reads the disc's own start-up program from the mounted disc and runs it three times, once
+each as A, B and C. The one region that gets through to the film (or to the menu) is the answer; the others stop or jump
+to the disc's warning screen. If it can't tell (Java-menu discs, discs with no region check), the drive's own region is
+used. The row's note says: if a disc won't play, pick its region (A, B or C) by hand.
+
+How it is loaded: as with A/B/C, the disc player runs from a patched copy in RAM. The copy has one library name changed
+(`libsdl.so` to `/tmp/s.so`, same length), so it loads the AUTO code, which loads the real library and passes every call
+through except the region read. A first attempt with a small launcher program in front of the disc player hung when a
+disc was swapped, so it was dropped.
+
+TV-tested with the drive set to A: a Region A disc and a Region B disc both play, including eject and re-insert, and
+nothing is written to the drive. `bdautotest <BDMV folder>` (same source) prints the three runs and the decision for a
+disc copied to a PC.
