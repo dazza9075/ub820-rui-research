@@ -160,3 +160,12 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
 - **Firmware map** ([FIRMWARE-MAP.md](docs/FIRMWARE-MAP.md)): all 488 programs and libraries in stock 1.82, sorted into
   keep / replaceable / unknown. About three quarters could in principle be replaced, but a full custom firmware would
   have to keep Panasonic's kernel, and the kept parts expect Panasonic's own app manager and UI protocols.
+
+## 2026-12-12
+
+- **Disc region change tested on the TV** ([IDEAS.md](docs/IDEAS.md), [ADMIN-PANEL.md](docs/ADMIN-PANEL.md)): a Region A
+  Blu-ray showed "INVALID REGION" on a region B player. After the remote combo **OPTION x3, 2, 1** (DVD stays 2,
+  Blu-ray becomes A) the player rebooted, the panel's Disc Region row read A, and the disc played. The button is
+  OPTION, not MENU as we first wrote. The drive can't report its region while the player is in standby.
+- `ub820region -r` prints the drive's whole reply, to compare before and after a change. Only the region value
+  changed; no change counter is visible.

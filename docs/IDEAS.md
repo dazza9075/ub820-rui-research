@@ -26,7 +26,7 @@ patches. Not looked at yet.
 
 | Idea | Notes |
 |---|---|
-| Region menu instead of key combinations *(community)* | **UI + a small native helper. Researched 2026-12-03:** the community patch unlocks Panasonic's own hidden region service in `apl_mgr`; the remote combo is MENU x3, then the DVD digit, then the BD digit. It writes the region to the drive subsystem with two `ioctl`s on `/dev/dtvrec/rtsc/oda`, and both disc players read it at every disc start. A read-only panel row now shows the region (2026-12-03, [ADMIN-PANEL.md](ADMIN-PANEL.md)). Setting it from the panel (the same two `ioctl`s) is not built: it writes to the drive and needs a disc to verify |
+| Region menu instead of key combinations *(community)* | **UI + a small native helper. Researched 2026-12-03:** the community patch unlocks Panasonic's own hidden region service in `apl_mgr`; the remote combo is OPTION x3, then the DVD digit, then the BD digit. It writes the region to the drive subsystem with two `ioctl`s on `/dev/dtvrec/rtsc/oda`, and both disc players read it at every disc start. A read-only panel row now shows the region (2026-12-03, [ADMIN-PANEL.md](ADMIN-PANEL.md)). **TV-tested 2026-12-12:** the remote combo (OPTION x3, DVD digit, BD digit) changed BD region B to A, the player rebooted, and a Region A Blu-ray that had shown "INVALID REGION" then played. Setting it from the panel (the same two `ioctl`s) is not built yet |
 
 ## Remote and background apps
 
