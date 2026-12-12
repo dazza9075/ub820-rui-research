@@ -110,3 +110,19 @@ same method as above: the view asks the localhost backend, and the backend answe
   and turned SSH off. Send panel keys ≥ 1.3 s apart, and check the screen before any OK.
 
 The panel's view script and its backend CGI are not in this repo, because the CGI carries a module key.
+
+## Blu-ray Region override (2026-12-12)
+
+A row under Disc Region: **Blu-ray Region  < Drive | A | B | C >**. LEFT/RIGHT choose, OK applies. With A, B or C, every
+Blu-ray is told that region, whatever the drive is set to. **Nothing is written to the drive**, so there is no change
+limit, and choosing Drive turns it off. DVDs are not affected (copy-protected DVDs are locked by the drive itself).
+
+How it works: the disc player (`apl_bdv`, started for each disc) reads the drive's region once and hands it to the disc
+as a number (A=1, B=2, C=4). `examples/player/bdregion.sh` makes a copy of the disc player in RAM with those three
+numbers set to one value and bind-mounts it over the original; it refuses unless the original is the exact build it was
+made for. Choosing a region while a Blu-ray plays waits until the disc is ejected. The choice survives restarts.
+
+Why not "all regions at once": the discs check for one exact value. One test disc's program
+(`scripts/mobjdump.py` disassembles a disc's `BDMV/MovieObject.bdmv`) reads: if region = A, stop; if region = B,
+play; if region = C, stop. A disc that stops on a wrong region shows a black screen; others show their own warning.
+TV-tested: a Region B disc that stopped on a black screen plays with the panel set to B, the drive still on A.

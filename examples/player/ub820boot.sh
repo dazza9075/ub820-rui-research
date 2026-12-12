@@ -79,6 +79,13 @@ if [ -x /tmp/netlctl ] && [ -f /tmp/netlwatch.sh ] && [ ! -f /conf/ub820.netflix
   echo "ub820boot: netlwatch started (Netflix preload off)"
 fi
 
+# Blu-ray region override (2026-12-12): RAM-only patched apl_bdv bind-mounted when /conf/ub820.bdregion = A|B|C
+# (absent = the drive's region). wait-apply waits while a Blu-ray plays. Log /tmp/bdregion.log. findings/region-select.md
+if [ -f /conf/ub820.bdregion ] && [ -f /tmp/bdregion.sh ]; then
+  $B setsid $B nohup $B sh /tmp/bdregion.sh wait-apply </dev/null >>/tmp/bdregion.log 2>&1 &
+  echo "ub820boot: Blu-ray region override $($B head -c 1 /conf/ub820.bdregion) (log /tmp/bdregion.log)"
+fi
+
 # web remote first: it does not depend on USB or the network being up
 $B pgrep -f "httpd -p 8822" >/dev/null || $B httpd -p 8822 -h /tmp/mediaweb
 echo "ub820boot: web remote :8822 $($B pgrep -f 'httpd -p 8822' >/dev/null && echo up || echo FAILED)"

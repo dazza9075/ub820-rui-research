@@ -173,3 +173,7 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
   LEFT/RIGHT pick an area (for example "DVD 1 / BD A: USA, Canada"), OK twice changes it, and the player restarts.
   It sends exactly what the remote combo sends, and refuses while a disc is playing. `ub820region set` does the same
   from a shell, with a dry run by default.
+- **Blu-ray region override, no drive change** ([ADMIN-PANEL.md](docs/ADMIN-PANEL.md)): a new panel row sets the region
+  every Blu-ray sees (A, B or C) without touching the drive, so it can be switched freely. Tested with a Region B disc
+  that showed only a black screen before. "All regions at once" doesn't work, because discs check for one exact value
+  (`scripts/mobjdump.py` shows a disc's region check). An automatic mode that reads the disc's own check is next.
