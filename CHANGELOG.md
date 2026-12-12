@@ -189,4 +189,15 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
   remote, so it needs an IR blaster. From static analysis only, untested on a stock player.
 - **External subtitles:** noted the community "UB820 Helper" project (RAM-only, stock 1.82/1.85, subtitles for disc
   playback) in [IDEAS.md](docs/IDEAS.md).
+- **Firmware deep-dive, round 2 (offline static analysis):**
+  - **Disc subtitles from USB:** Panasonic's own subtitle engine for Blu-ray playback reads `sub/sub.srt` from a USB
+    stick and draws it over the film. Stock firmware hides it behind a switch that the community region-free preset
+    already turns on (confirmed in the running processes). A TV test is next.
+  - **DVD region:** the DVD software doesn't compare regions itself; it relies on the kernel, which skips its check
+    after the community region combo. Discs whose own menus check the player's region can still refuse, so a
+    one-byte RAM patch (report region 1) is ready for testing with a Region 1 disc.
+  - **Hidden features:** mapped the start-up feature switches (one notable one still off: external DAC / high-rate
+    audio options), the settings-memory bytes the region tools touch, and the front-panel service menus.
+  - **Last 12 unidentified programs:** all identified (closed captions, stock file player, Japanese text input,
+    recorder leftovers, dead code). No network listeners, telemetry or backdoors.
 
