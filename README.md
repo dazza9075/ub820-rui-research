@@ -65,6 +65,8 @@ of each doc; ideas not yet started are in [IDEAS.md](docs/IDEAS.md).
 
 ## Documentation
 
+New here? Start with [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md): the whole project in order, from a stock player to today.
+
 | Doc | Topic |
 |---|---|
 | [METHOD.md](docs/METHOD.md) | full walkthrough: custom firmware, key capture, UI decryption |
