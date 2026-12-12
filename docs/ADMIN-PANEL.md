@@ -143,3 +143,8 @@ disc was swapped, so it was dropped.
 TV-tested with the drive set to A: a Region A disc and a Region B disc both play, including eject and re-insert, and
 nothing is written to the drive. `bdautotest <BDMV folder>` (same source) prints the three runs and the decision for a
 disc copied to a PC.
+
+Behaviour note: after standby with a disc that was playing, the player loads the disc, stops at the Ultra HD Blu-ray
+splash and waits for PLAY to resume. That is stock behaviour: it happens the same with the override off. The Disc Region
+row's drive change was also TV-tested (preset 2B: the player restarted and the drive read DVD 2, BD B).
+
