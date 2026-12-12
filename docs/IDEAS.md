@@ -44,3 +44,11 @@ patches. Not looked at yet.
 | USB / network playback without Panasonic's limits *(community)* | Largely covered by our player (DD+, TrueHD/Atmos, DTS-HD MA, HEVC HDR from NAS and USB, [SUPPORTED-FORMATS.md](SUPPORTED-FORMATS.md)). Unlocking Panasonic's own player is not planned |
 | 3D *(community)* | Side-by-side / top-and-bottom files should play now (TV set to 3D by hand). Blu-ray 3D (MVC) is decoded by the hardware for discs, but how the disc player feeds it and signals 3D over HDMI isn't mapped. 4K MV-HEVC is a different codec and not expected to work. Nobody here has a 3D TV to test with |
 | Hi-res FLAC music output | **Done** 2026-12-03 ([MUSIC-PLAYER.md](MUSIC-PLAYER.md)); multichannel still open |
+
+**External subtitles (noted 2026-12-12).** The stock UB820 already reads external `.srt`/`.sub`/`.txt` for **MKV**
+files from USB (same folder, same name). For discs, the community project "UB820 Helper"
+(https://github.com/troleqmaster816/ub820-external-subtitles, MIT) loads into RAM on stock firmware 1.82/1.85 from a
+USB stick and draws `.srt`/`.sup` subtitles over Blu-ray playback. Not tried here: its hooks target stock binaries,
+and this project's player runs modified firmware with its own patches. Ideas for us: `.srt` for any container in our
+own media player; reading its disc-subtitle approach to see if it fits the admin panel.
+

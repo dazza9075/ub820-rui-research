@@ -184,3 +184,9 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
 - **DVD region research:** the region is kept by the player's kernel in a small protected record with no change
   counter, so changes appear unlimited; the community combo also overwrites the stored factory default. Whether the
   drive itself refuses wrong-region copy-protected DVDs is still to be tested with a Region 1 disc.
+- **Stock firmware region combo** ([STOCK-REGION-COMBO.md](docs/STOCK-REGION-COMBO.md)): unmodified 1.82 firmware has
+  a hidden 11-press infrared sequence that sets the DVD region (not Blu-ray). Three of its codes aren't on the normal
+  remote, so it needs an IR blaster. From static analysis only, untested on a stock player.
+- **External subtitles:** noted the community "UB820 Helper" project (RAM-only, stock 1.82/1.85, subtitles for disc
+  playback) in [IDEAS.md](docs/IDEAS.md).
+
