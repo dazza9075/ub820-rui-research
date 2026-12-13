@@ -96,3 +96,53 @@ a new message. That approach was dropped.
   coincided with the one freeze.
 - Never write traces into the player's `/tmp`. A tracer that did so starved YouTube, left the decoder library stale,
   and the next app's `vcavsrv` crashed until a reboot.
+
+## 6. Getting the console output (UART or software)
+
+The Panasonic daemons (mocserver, gserver, the `apl_*` apps, the subtitle engine's `[ESL]` lines) print their
+diagnostics to `/dev/console`, not to a log file. There are two ways to read it.
+
+### 6a. Serial header (hardware)
+
+On the DP-UB820 main board, the console is the 6-pin header **P51903**: 3.3 V TTL, **115200 8N1** [M].
+
+| Pin | Signal | Connect to |
+|---|---|---|
+| 1 | XDIAG | nothing (see below) |
+| 2 | XRESET | nothing |
+| 3 | SBI (player RX) | adapter TX |
+| 4 | GND | adapter GND |
+| 5 | 3V3 | **nothing**: don't power the adapter from it |
+| 6 | SBO (player TX) | adapter RX |
+
+- Any **3.3 V** USB-serial adapter works (we use a CH340). A 5 V adapter can damage the SoC.
+- You get the whole boot log, kernel messages and every daemon's console output, with no root shell needed.
+- Some daemons also read commands from this console (mocserver and the fan daemon have debug menus). Some of those
+  commands change outputs or switch hardware blocks off; reading is safe, typing is at your own risk.
+- XDIAG briefly to GND at power-on slows a crash-looping boot, which helps when recovering a bad flash.
+- **Other models (UB420/424/450/9000):** we have not checked whether they use the same header number or pinout.
+  Check the silkscreen and measure (GND by continuity, TX idles at 3.3 V) before connecting anything.
+
+### 6b. `conscap` (software, needs a root shell)
+
+[`examples/player/conscap.c`](../examples/player/conscap.c) captures the same daemon output with no soldering. It
+opens a pseudo-terminal, points `/dev/console` at it (`TIOCCONS`), writes everything it reads to a file for a fixed
+number of seconds, then puts the console back.
+
+```sh
+# build on the PC (zig 0.17, same target as our other tools)
+zig cc -target arm-linux-gnueabihf.2.20 -O2 -s conscap.c -o conscap
+# on the player, as root
+/tmp/conscap 60 /tmp/con.txt            # capture 60 s (max 600), default size cap 4 MB
+/tmp/conscap 120 /tmp/con.txt 1000000   # 120 s, cap at 1 MB
+```
+
+- **Safe by design:** it always drains the pty, so a console writer can never block on it. If the output file is full
+  or fails, it keeps reading and discards. A hard `alarm()` ends it. On exit it clears the redirect explicitly, and
+  if it is killed (even with SIGKILL), the kernel drops the redirect when the pty closes.
+- **What it does not capture:** kernel messages (`printk`) still go only to the UART. Use `dmesg` or
+  [`ub820klog.sh`](../examples/diag/README.md) for those.
+- While it runs, the daemon output goes to the file instead of the UART.
+- Only one redirect can exist at a time; a second `conscap` fails with `TIOCCONS fail` until the first ends.
+- `/tmp` is RAM: keep captures short, copy the file off and delete it.
+- Don't change the console log level to make it quieter or louder (see §2).

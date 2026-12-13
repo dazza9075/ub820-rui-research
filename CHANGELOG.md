@@ -235,3 +235,5 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
   scripts (magic `0xDEAD0007`) with no extra wrapper, encryption or checksum, so standard knowledge of that format
   applies: they can be disassembled and decompiled, and edited caches load as long as the magic matches. No
   Panasonic code is published here.
+- **Console access documented:** the UB820's serial header (P51903, 3.3 V, 115200 8N1) and pinout, and how to use
+  `conscap` to capture the daemons' console output in software with no soldering ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md) §6).

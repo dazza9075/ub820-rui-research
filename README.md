@@ -84,7 +84,7 @@ New here? Start with [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md): the whole proje
 | [NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md) | 2026-11-29: in-session seek, PTS fix, 24p, front panel, resume, boot auto-load, home tile |
 | [HD-ROUTE-AND-24P.md](docs/HD-ROUTE-AND-24P.md) | 2026-11-29 to 12-01: HD/4KOTT route per file, HDMI mode preset and retry, lossless routing |
 | [MUSIC-PLAYER.md](docs/MUSIC-PLAYER.md) | 2026-11-30: the music player, jukebox audio path, library index |
-| [DIAGNOSTICS.md](docs/DIAGNOSTICS.md) | 2026-11-30: memory footprint, the Prime Video crash, kernel-log tools |
+| [DIAGNOSTICS.md](docs/DIAGNOSTICS.md) | 2026-11-30: memory footprint, the Prime Video crash, kernel-log tools; serial header pinout and console capture |
 | [SUPPORTED-FORMATS.md](docs/SUPPORTED-FORMATS.md) | supported formats at a glance |
 | [SCREENSHOTS.md](docs/SCREENSHOTS.md) | TV and web remote screenshots |
 | [IDEAS.md](docs/IDEAS.md) | potential work, including community suggestions |
