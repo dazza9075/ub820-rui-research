@@ -10,12 +10,12 @@ Items marked *(community)* came from a forum discussion with the author of a UB8
 ## Disc playback (native)
 
 All of these live in the disc-playback code (`apl_bdv` and friends), which so far has only had the small region-free
-patches. Not looked at yet.
+patches. Its command queue and status flow were mapped on 2026-12-13 (static, untested).
 
 | Idea | Notes |
 |---|---|
 | Real "PUO off" *(community)* | Allow every user operation the disc forbids, not just fast forward. Today skip is often blocked on BD; pressing Stop then Top Menu twice sometimes gets round it |
-| Better resume *(community)* | Make resume work on more Blu-ray discs |
+| Better resume *(community)* | Make resume work on more Blu-ray discs. **2026-12-13:** the "stops at the splash after standby" behaviour is the stock resume point (saved at standby, held until PLAY). Sending PLAY over the LAN remote after power-on, or a small patch, could make it continue by itself; untested |
 | BD structure on DVD media *(community)* | The player plays AVCHD on DVD (V1 files) but refuses BD structure on DVD (V2 files). There is no technical reason for that |
 | TrueHD without an AC-3 core on BD *(community)* | Not standard, but there's no reason it shouldn't work, at least as bitstream |
 | Fast start *(community)* | Play the main title straight away (the longest title, or the first of several similar-length titles for series discs), like some older DVD players |
@@ -34,6 +34,8 @@ patches. Not looked at yet.
 | Idea | Notes |
 |---|---|
 | Netflix background preload off | **Done** 2026-12-01 on the test player (a small tool sends the app manager's own "suspend disable" message; nothing is written to settings). See [DIAGNOSTICS.md](DIAGNOSTICS.md) §1. Other apps preloading: not checked *(community)* |
+| "Now playing" and power from Home Assistant / the panel | **Researched 2026-12-13 (static):** the built-in LAN remote has status queries (play state, counter) and separate power on/off commands. Untested |
+| TV on / input switch from the panel | **Researched 2026-12-13 (static):** Panasonic's CEC service lets a local program wake the TV, switch its input or put it in standby. Untested |
 | Disable or remap the NETFLIX button *(community)* | The 424/824 remote's button is easy to hit. The remote input path is known; the button's handling is not mapped yet |
 
 ## Our media player

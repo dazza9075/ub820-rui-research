@@ -201,3 +201,27 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
   - **Last 12 unidentified programs:** all identified (closed captions, stock file player, Japanese text input,
     recorder leftovers, dead code). No network listeners, telemetry or backdoors.
 
+## 2026-12-13
+
+- **Firmware deep-dive, round 3 (offline static analysis, nothing tried on the player yet, DRM skipped):**
+  - **LAN remote:** Panasonic's built-in network remote has status queries as well as keys: one returns play state
+    (stop/play/pause/FF/rewind/slow) and a counter, which is enough for a "now playing" line in a panel or Home
+    Assistant. There are separate power on/off commands and a seek-to-time command. Stock firmware wants a per-request
+    hash from a registered app; the community region-free build's patch skips that. Requests are accepted from the same
+    subnet only. A DLNA renderer ("Play To") exists in the code; whether it is advertised is unchecked.
+  - **Output controller:** maps the AV output service's commands. SDR→HDR10 and SDR/HDR10→Dolby Vision conversion exist
+    but are only switched on by the Netflix app. There is an EDID override (deep colour, 24p, audio formats; no HDR),
+    the HDR Optimizer only caps HDR10 metadata by TV type, and there are no hidden test patterns. The high-rate audio
+    switch (off on the UB820, on for the UB9000) is read only at start-up.
+  - **Blu-ray control:** the disc player takes chapter, title, time, audio, subtitle, angle and top-menu commands on its
+    event queue without checking the sender, so a small native helper could drive them. Status is only pushed one way
+    to the UI. The stop at the UHD splash after standby is the stock resume point: it is saved at standby and, for the
+    same disc, the player waits for PLAY.
+  - **Setup menus:** the menu builder was run in an emulator with this player's settings and matches the real EU menu.
+    Almost nothing useful is hidden on EU models; the only candidates are IP Control (Control4 discovery) and US voice
+    guidance. No secret key sequences in Setup.
+  - **Fan and HDMI-CEC:** the fan follows SoC and drive temperatures and never stops while on; there is no safe quieter
+    mode. TV-remote keys over CEC: subtitle, pop-up menu, angle and volume are dropped. A local program can wake the TV,
+    switch its input or put it in standby through Panasonic's CEC service.
+  - **Stock file player:** the real chain was identified. MKV with E-AC-3, TrueHD or Opus audio is refused; sidecar
+    subtitles work for AVI/MKV only (SRT, MicroDVD, TMPlayer) and fail if the file starts with a UTF-8 BOM.
