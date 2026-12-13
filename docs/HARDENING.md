@@ -34,6 +34,19 @@ Order matters. A hanging `/conf` hook must never block recovery:
    skips experimental code**. Health = manager **and** renderer process up and stable over a window
    (process existence alone is not health).
 
+**Step 1 in full (GPU power policy).** It is a standard Mali kernel-driver setting, not Panasonic code, and the
+whole thing is one line in the boot script:
+
+```sh
+echo always_on > /sys/class/misc/mali0/device/power_policy
+```
+
+`cat /sys/class/misc/mali0/device/power_policy` lists the driver's policies with the active one in brackets; stock
+runs `demand` (GPU cores power down when idle). It was added hoping to make the slow home menu snappier. On the TV
+it *felt* a little quicker, but that was never measured, and the slowness turned out to be the JavaScript UI
+itself, not the GPU. Treat it as harmless and probably near-useless: it costs a little idle power and heat, and
+`echo demand > …` or a reboot without it undoes it. Candidate for removal from future builds.
+
 Keep an **independent telnet/SSH recovery service** launched separately (never gated by experiments),
 a **USB_SAFE** marker file that skips all `/conf` hooks at boot (validate it physically), a process cap
 (`ulimit -u`) early, and a **strict log ceiling** (log to tmpfs, persist only a bounded tail to the tiny
