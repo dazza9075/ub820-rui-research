@@ -225,3 +225,13 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
     switch its input or put it in standby through Panasonic's CEC service.
   - **Stock file player:** the real chain was identified. MKV with E-AC-3, TrueHD or Opus audio is refused; sidecar
     subtitles work for AVI/MKV only (SRT, MicroDVD, TMPlayer) and fail if the file starts with a UTF-8 BOM.
+- **Why the menus are slow (measured, read-only):** during menu navigation the UI process used about 30 ms of CPU per
+  key press and its threads were asleep almost all the time; CPU, GPU, RAM and storage were all mostly idle. The
+  idle "load average ~12" is 12 Panasonic driver threads sleeping on events, not congestion. The delay is waiting
+  (timers, animations, replies from other services), not computing. The GPU `always_on` tweak is near-useless
+  ([HARDENING.md](docs/HARDENING.md)).
+- **Menu bytecode format identified:** the UI engine is Mozilla **SpiderMonkey 1.8.0** (a 2007 pre-release,
+  interpreter only, no JIT), not WebKit/V8. The precompiled `.js.cache` files are SpiderMonkey's standard serialized
+  scripts (magic `0xDEAD0007`) with no extra wrapper, encryption or checksum, so standard knowledge of that format
+  applies: they can be disassembled and decompiled, and edited caches load as long as the magic matches. No
+  Panasonic code is published here.
