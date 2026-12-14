@@ -103,6 +103,7 @@ New here? Start with [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md): the whole proje
 - `firmware-recipes/`: the shell additions we inject (telnet supervisor + startrc hook). The region-free patches,
   busybox binary and repack tool come from upstream (see below).
 - `tools/ns-redirect.sh`: the persistent Network Services redirect toggle.
+- `tools/tiwin6probe/`: traces `TiOpenDisplay(6)` (BD external subtitle display open), with source, reproducible build and SHA256SUMS.
 - `examples/native/`: native-access examples (vendor library calls, OSD plane, probes, the player skeleton).
 - `examples/player/`: the native media player: player, launcher, subtitle/OSD overlay, key daemon, web remote, music
   backend, read-ahead buffer, NAS clients, boot loader and build scripts.
