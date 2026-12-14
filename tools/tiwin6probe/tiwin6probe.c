@@ -5,6 +5,10 @@
  * Why: on a UB420, BD .srt subtitles fail with "[ESL] TiOpenDisplay err" and libtiwin's
  * open/ioctl failure paths are silent. This shows which step fails.
  *
+ * v2: also turns on libtiwin's own debug output (TiSetDebugPrint), prints TiGetDblbufFlag(),
+ * and dumps UCDD_Get_MemInfo() for the memory regions libtiwin maps display ids to
+ * (plane 6 = region 0x127 single-buffer, 0x12e double-buffer). All read-only queries.
+ *
  * Usage:  ./tiwin6probe [environ-file] [id ...]
  *   environ-file: NUL-separated env to apply before loading libtiwin,
  *                 e.g. /proc/$(pidof apl_medm)/environ   ("-" = keep current env)
@@ -80,6 +84,25 @@ int connect(int fd, const struct sockaddr* sa, socklen_t l){
 
 typedef void* (*open_t)(int);
 typedef int   (*close_t)(void*);
+typedef int   (*setdbg_t)(int,int,int,int);
+typedef int   (*getdbl_t)(void);
+typedef int   (*meminfo_t)(int,void*);
+
+static void dump_regions(void){
+    void* u=dlopen("libucdd.so",RTLD_NOW|RTLD_GLOBAL);
+    meminfo_t gm=u?(meminfo_t)dlsym(u,"UCDD_Get_MemInfo"):0;
+    if(!gm){ w("[t6] UCDD_Get_MemInfo not found\n"); return; }
+    /* region codes from libtiwin's id->region tables (both variants) */
+    static const int reg[]={0xbd,0xdb,0x13e,0x163,0x176,0x126,0x127,0x12e,0x108,0x13f,0xbf};
+    for(unsigned i=0;i<sizeof reg/sizeof reg[0];i++){
+        unsigned int b[22]; memset(b,0,sizeof b);
+        int r=gm(reg[i],b);
+        w("[t6] meminfo region "); wh(reg[i]); w(" rc="); wi(r);
+        w(" type="); wi((int)b[1]); w(" size="); wh(b[4]); w(" addr="); wh(b[6]); w(" raw:");
+        for(int k=0;k<22;k++){ w(" "); wh(b[k]); }
+        w("\n");
+    }
+}
 
 int main(int argc, char** argv){
     w("[t6] tiwin6probe\n");
@@ -99,6 +122,11 @@ int main(int argc, char** argv){
     open_t TiOpenDisplay=(open_t)dlsym(h,"TiOpenDisplay");
     close_t TiCloseDisplay=(close_t)dlsym(h,"TiCloseDisplay");
     if(!TiOpenDisplay){ w("[t6] no TiOpenDisplay\n"); return 1; }
+    setdbg_t TiSetDebugPrint=(setdbg_t)dlsym(h,"TiSetDebugPrint");
+    getdbl_t TiGetDblbufFlag=(getdbl_t)dlsym(h,"TiGetDblbufFlag");
+    if(TiGetDblbufFlag){ w("[t6] TiGetDblbufFlag() = "); wi(TiGetDblbufFlag()); w("\n"); }
+    dump_regions();
+    if(TiSetDebugPrint){ TiSetDebugPrint(0xff,0xff,0xff,0xff); w("[t6] libtiwin debug output on\n"); }
 
     int ids[16], nid=0;
     for(int i=2;i<argc&&nid<16;i++) ids[nid++]=atoi(argv[i]);
