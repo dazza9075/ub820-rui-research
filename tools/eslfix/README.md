@@ -1,4 +1,4 @@
-# eslfix: BD external subtitles on single-buffer models (DP-UB420)
+# eslfix: BD external subtitles on single-buffer models (DP-UB420/UB424)
 
 Panasonic UniPhier PXs3 players can show an external `.srt` file over a Blu-ray film.
 Put **`sub/sub.srt`** on a FAT32 USB stick, start the disc, and turn the external subtitle
@@ -44,8 +44,10 @@ player, during Blu-ray playback. Do not guess.
   and `sub/sub.srt` text is drawn over the film.
 - **DP-UB820, donor test:** with the swap forced to region `0x331` (`force 331`), the text is drawn into
   `0x331` and shown over the film. The swapped-buffer method works.
-- **DP-UB420 (single-buffer):** the plane 6 fix is confirmed there (`TiOpenDisplay(6) ok`). The donor
-  step has **not** been tested on a DP-UB420 yet.
+- **DP-UB420 / DP-UB424 (single-buffer):** confirmed working with `eslfix-install.sh 331`. `ucddwatch`
+  showed `0x331`, `0x25d` and `0x330` unchanged for two minutes of Blu-ray playback. With the donor in
+  place the log shows `dblbuf flag now 0`, `TiOpenDisplay(6) ok`, `region 0x333 -> donor 0x331`, and
+  `ESL_Open` without the `esl_ret[5]` error, and the `sub/sub.srt` text is shown over the film.
 
 ## Install (lasts until reboot)
 

@@ -237,3 +237,11 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
   Panasonic code is published here.
 - **Console access documented:** the UB820's serial header (P51903, 3.3 V, 115200 8N1) and pinout, and how to use
   `conscap` to capture the daemons' console output in software with no soldering ([DIAGNOSTICS.md](docs/DIAGNOSTICS.md) §6).
+
+## 2026-12-15
+
+- **BD external subtitles on the DP-UB420/UB424:** two causes found and worked around by
+  [`tools/eslfix`](tools/eslfix/) v2: the subtitle plane opens before the single/double-buffer mode is known, and the
+  subtitle text-buffer region (`0x333`) is not reserved on that model. eslfix lends it an idle reserved region chosen
+  with the new [`tools/ucddwatch`](tools/ucddwatch/) ([`tools/ucddscan`](tools/ucddscan/) lists the regions).
+  Confirmed working on a DP-UB420 with region `0x331`.
