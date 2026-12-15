@@ -4,8 +4,8 @@ Panasonic UniPhier PXs3 players can show an external `.srt` file over a Blu-ray 
 Put **`sub/sub.srt`** on a FAT32 USB stick, start the disc, and turn the external subtitle
 item **on in the Option menu**. That item only appears when the player finds `sub/sub.srt`.
 
-On the DP-UB420 (and probably other single-buffer models) this never works. The log shows
-`[ESL] ... TiOpenDisplay err`, and the Option item does nothing. `libeslfix.so` works around the cause.
+On the DP-UB420 (and probably other single-buffer models) this never works, for two separate
+reasons. `libeslfix.so` (version 2) works around both.
 
 ## The bug
 
@@ -22,18 +22,41 @@ learned. Its single-buffer region (`0x127`) is reserved and works. You can check
 opens and closes display 0 once, which sets the flag, then makes the real call. On a
 double-buffer player the flag ends up the same as it would have, so nothing changes.
 
+## The second bug: no text buffer (version 2)
+
+With plane 6 fixed, the subtitle code next maps memory region **`0x333`**, its 1498x408 ARGB text
+buffer. The log then shows `ESL_Open: esl_tst_PreDisplay():ERR esl_ret[5]` if the region is missing.
+On a DP-UB820 it is an 8 MB reserved block. On a DP-UB420 it is **not reserved at all**
+([`ucddscan`](../ucddscan/) shows `0x333 type=3 size=0x0`).
+
+Version 2 can lend the subtitle code a different reserved region of at least 2.4 MB (the "donor").
+It interposes `UCDD_Get_MemInfo`, `UCDD_Map_Mem` and `UCDD_Unmap_Mem` and rewrites only id `0x333`,
+and only when `0x333` is not reserved. Nothing else in the player uses `0x333`. Every other id
+passes through unchanged.
+
+**The donor must be a region nothing else uses during Blu-ray playback**, or the subtitle text and
+its real owner would overwrite each other. Pick it with [`ucddwatch`](../ucddwatch/) on your own
+player, during Blu-ray playback. Do not guess.
+
 ## Status
 
 - **DP-UB820 (double-buffer):** installed and tested with a disc. The disc plays normally, plane 6 opens,
   and `sub/sub.srt` text is drawn over the film.
-- **DP-UB420 (single-buffer):** the failing step is shown fixed by `tiwin6probe <env> 0 6`. Whether
-  the subtitle text then draws has **not** been tested yet.
+- **DP-UB820, donor test:** with the swap forced to region `0x331` (`force 331`), the text is drawn into
+  `0x331` and shown over the film. The swapped-buffer method works.
+- **DP-UB420 (single-buffer):** the plane 6 fix is confirmed there (`TiOpenDisplay(6) ok`). The donor
+  step has **not** been tested on a DP-UB420 yet.
 
 ## Install (lasts until reboot)
 
 Root shell, no disc playing, from the folder that holds these files:
 
-    /bin/busybox sh eslfix-install.sh
+    /bin/busybox sh eslfix-install.sh            plane 6 fix only
+    /bin/busybox sh eslfix-install.sh 331        also lend region 0x331 to the subtitle code,
+                                                 only if 0x333 is not reserved
+    /bin/busybox sh eslfix-install.sh force 331  always swap (testing on a model that has 0x333)
+
+Use a donor id only after `ucddwatch` has shown it idle on your player.
 
 It copies the library to `/tmp/eslfix`, and bind-mounts the real `apl_meda_bdplay` there
 under the same name. It then bind-mounts a three-line wrapper over `apl_meda_bdplay` that starts
@@ -44,6 +67,13 @@ Each disc start logs to `/tmp/eslfix.log`:
     [eslfix] pre-open display 0: 1 ok
     [eslfix] dblbuf flag now 1          (0 on a single-buffer player)
     [eslfix] TiOpenDisplay(6) ok
+
+and, with a donor:
+
+    [eslfix] region 0x333: rc 0x0, type 0x3, size 0x0
+    [eslfix] region 0x333 -> donor 0x331, size 0x7e9000, addr 0x...
+    [eslfix] UCDD_Map_Mem(0x333 as 0x331) = 0x0
+    [eslfix] UCDD_Get_MemInfo(0x333 as 0x331) = 0x0, type 0x1
 
 Remove it with `/bin/busybox sh eslfix-uninstall.sh` (no disc playing), or reboot.
 
