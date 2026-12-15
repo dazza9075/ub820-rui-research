@@ -105,6 +105,7 @@ New here? Start with [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md): the whole proje
 - `tools/ns-redirect.sh`: the persistent Network Services redirect toggle.
 - `tools/tiwin6probe/`: traces `TiOpenDisplay(6)` (BD external subtitle display open), with source, reproducible build and SHA256SUMS.
 - `tools/eslfix/`: fix for BD external subtitles (`sub/sub.srt`) on single-buffer models such as the DP-UB420, with install/uninstall scripts.
+- `tools/ucddscan/`: read-only list of the player's reserved memory regions (`UCDD_Get_MemInfo`), with source, reproducible build and SHA256SUMS.
 - `examples/native/`: native-access examples (vendor library calls, OSD plane, probes, the player skeleton).
 - `examples/player/`: the native media player: player, launcher, subtitle/OSD overlay, key daemon, web remote, music
   backend, read-ahead buffer, NAS clients, boot loader and build scripts.
