@@ -5,7 +5,8 @@ disc by themselves: when it is put in, and at power-on with a disc in the tray. 
 reads the disc and **stays on the Home Menu**. The disc starts when you pick it there, as usual.
 
 Tested on a DP-UB820 (firmware 1.82 base), Blu-ray: insert and power-on from standby both stay on the Home Menu, and
-starting from the Home Menu plays normally. DVD and CD: not tested yet (the same code path is skipped for every disc
+starting from the Home Menu plays normally. A cold boot with a disc in needs an early hook or a patched file (see
+Limitation below). DVD and CD: not tested yet (the same code path is skipped for every disc
 type, so they should behave the same).
 
 ## How it works
@@ -31,8 +32,21 @@ current bytes are exactly the stock or the patched form.
     ./noautoplay on            restore stock autoplay
 
 `off`/`on` write the byte into the running process through `/proc/<pid>/mem`, the way a debugger sets a
-breakpoint: no restart, nothing written to flash, and a reboot undoes it. To keep it, run `noautoplay off` from a
-boot script once `apl_medm` is up (as early as you can, because `apl_medm` checks a disc in the tray soon after boot).
+breakpoint: no restart, nothing written to flash, and a reboot undoes it. `apl_medm` keeps running through standby,
+so after one `noautoplay off` both insert and power-on from standby stay blocked until the next reboot.
+
+### Limitation: a cold boot with a disc in the tray
+
+After a full restart (reboot, power cut, mains off), `apl_medm` sends its start request **about 13 to 16 seconds
+after boot** (measured on a DP-UB820). A live patch only helps if it lands before that, so `noautoplay off` must run
+from a hook that starts right after `apl_medm` appears. On our player every hook that runs from writable storage
+comes later (16 s and after), so a cold boot with a disc already in still autostarts. Insert and standby are fine.
+
+Two ways to cover the cold boot too:
+
+- **Patch the file in your firmware image** (`noautoplay patch`, below). No race at all. The catch: with a patched
+  file, `noautoplay on` cannot restore stock at run time (it does not know the original byte); reflash or rebuild.
+- **An early init hook** that polls for `apl_medm` (every ~50 ms) and runs `noautoplay off` the moment it has a pid.
 
 For a firmware image instead:
 
