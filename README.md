@@ -107,6 +107,7 @@ New here? Start with [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md): the whole proje
 - `tools/eslfix/`: fix for BD external subtitles (`sub/sub.srt`) on single-buffer models such as the DP-UB420: plane 6 open order and (v2) a donor for the missing text buffer region, with install/uninstall scripts.
 - `tools/ucddscan/`: read-only list of the player's reserved memory regions (`UCDD_Get_MemInfo`), with source, reproducible build and SHA256SUMS.
 - `tools/ucddwatch/`: read-only activity check of reserved memory regions (finds an idle donor buffer for eslfix), with source, reproducible build and SHA256SUMS.
+- `tools/noautoplay/`: stops disc autoplay on insert and at power-on (two 1-byte patches found by pattern in the media manager, applied live in RAM or to a firmware file), with source, reproducible build and SHA256SUMS.
 - `examples/native/`: native-access examples (vendor library calls, OSD plane, probes, the player skeleton).
 - `examples/player/`: the native media player: player, launcher, subtitle/OSD overlay, key daemon, web remote, music
   backend, read-ahead buffer, NAS clients, boot loader and build scripts.

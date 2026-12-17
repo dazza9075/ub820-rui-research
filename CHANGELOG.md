@@ -245,3 +245,10 @@ Player polish ([NATIVE-PLAYER-POLISH.md](docs/NATIVE-PLAYER-POLISH.md)):
   subtitle text-buffer region (`0x333`) is not reserved on that model. eslfix lends it an idle reserved region chosen
   with the new [`tools/ucddwatch`](tools/ucddwatch/) ([`tools/ucddscan`](tools/ucddscan/) lists the regions).
   Confirmed working on a DP-UB420 with region `0x331`.
+
+## 2026-12-18
+
+- **Disc autoplay can be switched off:** the media manager `apl_medm`, not the Blu-ray engine, starts a disc on insert
+  and at power-on. [`tools/noautoplay`](tools/noautoplay/) finds the two places by byte pattern and blocks them
+  (one byte each), live in RAM or in a firmware file. The disc then waits on the Home Menu. Tested on a DP-UB820 with
+  Blu-ray (insert and power-on from standby).
